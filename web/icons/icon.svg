@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Background -->
+  <rect width="512" height="512" fill="#0d0d1a" rx="64"/>
+
+  <!-- Onion rings (bottom-right corner, concentric arcs) -->
+  <g opacity="0.35" stroke="#a9dc76" stroke-width="6" fill="none">
+    <circle cx="420" cy="420" r="60"/>
+    <circle cx="420" cy="420" r="90"/>
+    <circle cx="420" cy="420" r="120"/>
+  </g>
+  <!-- Onion center dot -->
+  <circle cx="420" cy="420" r="14" fill="#a9dc76" opacity="0.55"/>
+
+  <!-- Terminal window chrome -->
+  <rect x="56" y="100" width="340" height="240" rx="10" fill="#1a1a2e" stroke="#2a2a4a" stroke-width="2"/>
+  <!-- Title bar -->
+  <rect x="56" y="100" width="340" height="36" rx="10" fill="#16213e"/>
+  <rect x="56" y="118" width="340" height="18" fill="#16213e"/>
+  <!-- Traffic lights -->
+  <circle cx="86" cy="118" r="7" fill="#e74c3c"/>
+  <circle cx="110" cy="118" r="7" fill="#f0a500"/>
+  <circle cx="134" cy="118" r="7" fill="#4caf50"/>
+
+  <!-- Terminal text lines -->
+  <!-- Line 1: faded command output -->
+  <rect x="76" y="158" width="180" height="8" rx="3" fill="#3a3a5a" opacity="0.8"/>
+  <!-- Line 2: shorter output -->
+  <rect x="76" y="178" width="120" height="8" rx="3" fill="#3a3a5a" opacity="0.6"/>
+  <!-- Line 3: empty -->
+  <!-- Line 4: prompt line -->
+  <!-- Prompt symbol $ -->
+  <text x="76" y="222" font-family="monospace" font-size="28" fill="#a9dc76" font-weight="bold">$</text>
+  <!-- Cursor block (blinking implied by design) -->
+  <rect x="104" y="200" width="18" height="26" rx="2" fill="#a9dc76" opacity="0.9"/>
+</svg>

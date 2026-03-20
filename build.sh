@@ -1,0 +1,140 @@
+#!/bin/bash
+set -e
+
+# Build script for Osh web shell
+# This builds the Wanix kernel with Tor capabilities and sets up the web directory
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WEB_DIR="$SCRIPT_DIR/web"
+TORTERM_DIR="$SCRIPT_DIR/../torterm"
+WANIX_DIR="$SCRIPT_DIR/../wanix"
+
+echo "=== Building Osh Web Shell ==="
+
+# Create output directories
+mkdir -p "$WEB_DIR/js" "$WEB_DIR/css" "$WEB_DIR/arti-pkg"
+
+# 1. Build the Wanix kernel with Tor capabilities
+echo ""
+echo ">>> Building osh.wasm (Go WASM kernel)..."
+cd "$SCRIPT_DIR"
+GOOS=js GOARCH=wasm /usr/lib/go-1.23/bin/go build \
+    -ldflags="-s -w" \
+    -trimpath \
+    -o "$WEB_DIR/osh.wasm" \
+    ./cmd/wanix-shell
+echo "    Built: $WEB_DIR/osh.wasm ($(du -h "$WEB_DIR/osh.wasm" | cut -f1))"
+
+# 2. Copy Go WASM runtime
+echo ""
+echo ">>> Copying wasm_exec.js..."
+if [ -f "$WANIX_DIR/web/wasm_exec.js" ]; then
+    cp "$WANIX_DIR/web/wasm_exec.js" "$WEB_DIR/"
+elif [ -f "/usr/lib/go-1.23/misc/wasm/wasm_exec.js" ]; then
+    cp "/usr/lib/go-1.23/misc/wasm/wasm_exec.js" "$WEB_DIR/"
+else
+    echo "    Warning: wasm_exec.js not found, using Go's default"
+    cp "$(go env GOROOT)/misc/wasm/wasm_exec.js" "$WEB_DIR/" 2>/dev/null || echo "    Failed to copy wasm_exec.js"
+fi
+echo "    Copied: $WEB_DIR/wasm_exec.js"
+
+# 3. Copy Arti WASM package (pre-built Rust WASM)
+echo ""
+echo ">>> Copying Arti WASM package..."
+if [ -d "$TORTERM_DIR/web/arti-pkg" ]; then
+    cp -r "$TORTERM_DIR/web/arti-pkg/"* "$WEB_DIR/arti-pkg/"
+    echo "    Copied: arti_bridge.js, arti_bridge_bg.wasm"
+else
+    echo "    Warning: Arti WASM package not found at $TORTERM_DIR/web/arti-pkg"
+    echo "    You may need to build it with: cd ../arti-bridge && wasm-pack build --target web"
+fi
+
+# 4. JavaScript bridge files live in web/js/ — no copy needed
+
+# 5. Check for Wanix runtime support files
+echo ""
+echo ">>> Checking for Wanix runtime files..."
+if [ -d "$WANIX_DIR/web/runtime" ]; then
+    echo "    Wanix runtime directory found"
+fi
+
+# 6. Post-compile WASM optimisation with wasm-opt (Binaryen)
+#    -Oz = maximum size reduction (DCE, function merging, inlining, etc.)
+#    Applied to both the Go-compiled kernel and the pre-built Rust arti bridge.
+#    wasm-opt v116 cuts osh.wasm from ~42 MB → ~35 MB and arti from ~21 MB → ~10 MB.
+echo ""
+echo ">>> Optimising WASM with wasm-opt -Oz..."
+if command -v wasm-opt >/dev/null 2>&1; then
+    for WASM_FILE in "$WEB_DIR/osh.wasm" "$WEB_DIR/arti-pkg/arti_bridge_bg.wasm"; do
+        if [ -f "$WASM_FILE" ]; then
+            BEFORE=$(du -h "$WASM_FILE" | cut -f1)
+            wasm-opt -Oz --enable-bulk-memory "$WASM_FILE" -o "$WASM_FILE"
+            AFTER=$(du -h "$WASM_FILE" | cut -f1)
+            echo "    $(basename "$WASM_FILE"): $BEFORE → $AFTER"
+        fi
+    done
+else
+    echo "    wasm-opt not found — skipping (install binaryen for smaller output)"
+fi
+
+# 7. Compress WASM assets for deployment
+#    Creates .br (Brotli q11) and .gz (gzip -9) alongside each .wasm file.
+#    deploy.sh uploads the compressed version as the canonical filename with
+#    Content-Encoding metadata so the browser decompresses transparently.
+echo ""
+echo ">>> Compressing WASM assets..."
+WEB_DIR="$WEB_DIR" node - <<'COMPRESS_EOF'
+const fs   = require('fs');
+const zlib = require('zlib');
+const path = require('path');
+
+const webDir = process.env.WEB_DIR;
+const targets = [
+    path.join(webDir, 'osh.wasm'),
+    path.join(webDir, 'arti-pkg', 'arti_bridge_bg.wasm'),
+];
+
+const jobs = [];
+for (const src of targets) {
+    if (!fs.existsSync(src)) { console.warn('    skip (not found):', src); continue; }
+    const raw = fs.statSync(src).size;
+
+    jobs.push(
+        new Promise((res, rej) => {
+            const out = fs.createWriteStream(src + '.br');
+            fs.createReadStream(src)
+                .pipe(zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }))
+                .pipe(out)
+                .on('finish', () => {
+                    const br = fs.statSync(src + '.br').size;
+                    console.log(`    ${path.basename(src)}: ${(raw/1e6).toFixed(1)} MB → br ${(br/1e6).toFixed(1)} MB (${Math.round((1-br/raw)*100)}% smaller)`);
+                    res();
+                })
+                .on('error', rej);
+        }),
+        new Promise((res, rej) => {
+            const out = fs.createWriteStream(src + '.gz');
+            fs.createReadStream(src)
+                .pipe(zlib.createGzip({ level: 9 }))
+                .pipe(out)
+                .on('finish', () => {
+                    const gz = fs.statSync(src + '.gz').size;
+                    console.log(`    ${path.basename(src)}: ${(raw/1e6).toFixed(1)} MB → gz ${(gz/1e6).toFixed(1)} MB (${Math.round((1-gz/raw)*100)}% smaller)`);
+                    res();
+                })
+                .on('error', rej);
+        })
+    );
+}
+
+Promise.all(jobs).catch(e => { console.error(e); process.exit(1); });
+COMPRESS_EOF
+
+echo ""
+echo "=== Build Complete ==="
+echo ""
+echo "Web directory contents:"
+ls -la "$WEB_DIR"
+echo ""
+echo "To serve locally, run: cd $WEB_DIR && python3 -m http.server 8080"
+echo "Then open: http://localhost:8080"

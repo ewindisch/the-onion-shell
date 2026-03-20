@@ -1,0 +1,16 @@
+{
+  "name": "osh-tests",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "vitest": "^2.1.0",
+    "@vitest/coverage-v8": "^2.1.0",
+    "happy-dom": "^15.0.0",
+    "@playwright/test": "^1.48.0",
+    "ssh2": "^1.16.0"
+  }
+}

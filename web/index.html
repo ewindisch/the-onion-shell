@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0d0d1a">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://snowflake-broker.torproject.net; style-src 'self'; img-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
+    <meta http-equiv="X-Content-Type-Options" content="nosniff">
+    <meta http-equiv="X-Frame-Options" content="DENY">
+    <meta http-equiv="Referrer-Policy" content="no-referrer">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Osh">
+    <title>The Onion Shell</title>
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="icons/icon-192.png">
+    <link rel="stylesheet" href="css/style.css">
+    <!-- xterm.js for terminal emulation -->
+    <link rel="stylesheet" href="css/xterm.min.css">
+    <!-- Capability check: must run before everything else.
+         Sets window.__oshCaps; renders a blocking error and prevents boot
+         if any hard requirement is missing. -->
+    <script src="js/compat.js"></script>
+    <!-- i18n core: must be first script so window.i18nReady is available immediately -->
+    <script src="js/i18n.js"></script>
+</head>
+<body>
+    <noscript>
+        <div style="position:fixed;inset:0;background:#0d0d1a;color:#c8d3f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;padding:2rem;z-index:99999">
+            <div style="max-width:560px">
+                <h1 style="color:#e74c3c;font-size:1.2rem;margin:0 0 1rem">&#x1f9c5; Osh requires JavaScript</h1>
+                <p style="color:#a0aac0;font-size:0.9rem">Enable JavaScript and reload the page.</p>
+            </div>
+        </div>
+    </noscript>
+    <div id="container">
+        <div id="header">
+            <h1>🧅 The Onion Shell</h1>
+            <div id="header-controls">
+                <!-- TorStatusWidget and lang selector mount here -->
+            </div>
+        </div>
+        <div id="terminal"></div>
+	<footer>The Onion Shell is a project of <a href="https://www.cyberdione.ai/">🌘 Cyberdione Labs</a> 2026.</footer>
+    </div>
+
+    <!-- xterm.js -->
+    <script src="js/xterm.min.js"></script>
+    <script src="js/xterm-addon-fit.min.js"></script>
+    <script src="js/xterm-addon-webgl.min.js"></script>
+
+    <!-- Go WASM runtime -->
+    <script src="wasm_exec.js"></script>
+
+    <!-- Arti WASM (Rust) — skipped if capability check failed -->
+    <script type="module" src="js/arti-init.js"></script>
+
+    <!-- IndexedDB directory cache: enabled automatically when running as an
+         installed PWA (standalone display mode), disabled for normal browser
+         visits.  See web/js/tor-dir-cache.js for threat model notes. -->
+    <script src="js/dir-cache-init.js"></script>
+    <script src="js/tor-dir-cache.js"></script>
+
+    <!-- Language selector widget -->
+    <script src="js/lang-selector.js"></script>
+
+    <!-- Status widget -->
+    <script src="js/status-widget.js"></script>
+
+    <!-- Tor Bridge (Go <-> Rust coordination) -->
+    <script src="js/tor-bridge.js"></script>
+
+    <!-- Disclaimer modal (first-load notice, gates Tor connection) -->
+    <script src="js/disclaimer.js"></script>
+
+    <!-- Dialing modal (AOL-style boot progress, wraps connection sequence) -->
+    <script src="js/dialing.js"></script>
+
+    <!-- Wanix Boot -->
+    <script src="js/boot.js"></script>
+
+    <!-- PWA: Service Worker registration + opt-in update wiring.
+         Placed last so all other scripts (status-widget.js etc.) have already
+         registered their event listeners before the SW registration fires. -->
+    <script src="js/sw-register.js"></script>
+</body>
+</html>

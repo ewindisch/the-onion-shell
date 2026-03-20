@@ -32,6 +32,7 @@ import (
 
 func main() {
 	log.SetFlags(log.Lshortfile)
+	go InitSponsor()
 
 	inst := runtime.Instance()
 

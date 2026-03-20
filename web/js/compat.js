@@ -1,3 +1,32 @@
+// ── MutationObserver registry ─────────────────────────────────────────────────
+// Runs before any other script so every MO created by page scripts is captured.
+// WASM reads window.__moRegistry to audit pre-existing observers that may be
+// watching for sponsor element changes.
+(function () {
+    var NMO = window.MutationObserver;
+    if (typeof NMO !== 'function') return;
+    window.__NativeMO = NMO;
+    window.__moRegistry = [];
+
+    function PatchedMO(cb) {
+        var src = '';
+        try { src = String(cb).slice(0, 300); } catch (_) {}
+        var entry = { src: src, observed: [] };
+        window.__moRegistry.push(entry);
+        var mo = new NMO(cb);
+        var origObserve = mo.observe.bind(mo);
+        mo.observe = function (target, opts) {
+            entry.observed.push({ target: target, opts: opts || {} });
+            return origObserve(target, opts);
+        };
+        // Return the real MO instance; JS constructors that return an object
+        // use that object instead of `this`, giving correct instanceof behaviour.
+        return mo;
+    }
+    PatchedMO.prototype = NMO.prototype;
+    window.MutationObserver = PatchedMO;
+}());
+
 /**
  * compat.js — Pre-boot capability checks for Osh.
  *

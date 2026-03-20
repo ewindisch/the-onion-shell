@@ -24,6 +24,20 @@
         return window.i18n ? window.i18n.t(key, params) : key;
     }
 
+    // ── Tamper detection ──────────────────────────────────────────────────────
+    // Queues warnings until the terminal is ready, then flushes them inline.
+
+    const _tamperQueue = [];
+    document.addEventListener('osh-tamper-detected', function () {
+        const msg = '\r\n\x1b[1;31m[WARN] Sponsor element tamper detected. ' +
+            'This may be a modified fork — verify the source at the official repository.\x1b[0m';
+        if (term) {
+            term.writeln(msg);
+        } else {
+            _tamperQueue.push(msg);
+        }
+    });
+
     // ── Terminal ──────────────────────────────────────────────────────────────
 
     let term = null;
@@ -71,6 +85,10 @@
         fitAddon = new FitAddon.FitAddon();
         term.loadAddon(fitAddon);
         term.open(el);
+
+        // Flush any tamper warnings that arrived before the terminal was ready.
+        for (const m of _tamperQueue) term.writeln(m);
+        _tamperQueue.length = 0;
 
         // Use WebGL renderer for hardware-accelerated glyph rendering.
         // Falls back to the default canvas renderer on GPU context loss.

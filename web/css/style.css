@@ -85,99 +85,6 @@ body {
     animation: pulse 1.5s ease-in-out infinite;
 }
 
-/* ── Tor Status Widget ───────────────────────────────────────────────── */
-
-.tsw {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.25rem 0.6rem;
-    border-radius: 12px;
-    font-size: 0.8rem;
-    cursor: default;
-    user-select: none;
-    background: #1a1a2e;
-    border: 1px solid #333;
-    transition: border-color 0.2s;
-}
-
-.tsw:hover { border-color: #555; }
-
-.tsw-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #555;
-    flex-shrink: 0;
-}
-
-.tsw-idle .tsw-dot    { background: #555; }
-.tsw-connecting .tsw-dot { background: #f0a500; animation: tsw-pulse 1s ease-in-out infinite; }
-.tsw-bootstrapping .tsw-dot { background: #4fa3e3; animation: tsw-pulse 0.8s ease-in-out infinite; }
-.tsw-connected .tsw-dot { background: #4caf50; }
-.tsw-error .tsw-dot   { background: #e74c3c; }
-
-@keyframes tsw-pulse {
-    0%, 100% { opacity: 1; }
-    50%       { opacity: 0.3; }
-}
-
-.tsw-label { color: #ccc; white-space: nowrap; }
-
-.tsw-connected .tsw-label { color: #4caf50; }
-.tsw-error .tsw-label     { color: #e74c3c; }
-
-.tsw-refresh {
-    background: none;
-    border: none;
-    color: #888;
-    cursor: pointer;
-    font-size: 1rem;
-    line-height: 1;
-    padding: 0 0.1rem;
-    display: inline-flex;
-    align-items: center;
-    transition: color 0.15s, transform 0.15s;
-}
-
-.tsw-refresh:hover  { color: #ccc; transform: rotate(45deg); }
-.tsw-refresh:active { transform: rotate(180deg); }
-.tsw-refresh:disabled { opacity: 0.4; cursor: default; }
-
-.tsw-tooltip {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    background: #252535;
-    border: 1px solid #444;
-    border-radius: 6px;
-    padding: 0.5rem 0.75rem;
-    font-size: 0.75rem;
-    color: #ccc;
-    white-space: pre;
-    z-index: 1000;
-    pointer-events: none;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-    min-width: 180px;
-}
-
-.tsw-update-badge {
-    background: none;
-    border: 1px solid #4fa3e3;
-    color: #4fa3e3;
-    cursor: pointer;
-    font-size: 0.75rem;
-    border-radius: 8px;
-    padding: 0.1rem 0.45rem;
-    line-height: 1.4;
-    white-space: nowrap;
-    transition: background 0.15s, color 0.15s;
-}
-
-.tsw-update-badge:hover  { background: #4fa3e3; color: #0d0d1a; }
-.tsw-update-badge:disabled { opacity: 0.5; cursor: default; }
-
 /* ── Disclaimer modal ────────────────────────────────────────────────── */
 
 .disclaimer-backdrop {
@@ -455,6 +362,271 @@ body {
     to   { opacity: 1; transform: scale(1); }
 }
 
+/* ── Connection config modal ─────────────────────────────────────────── */
+
+.connconf-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.88);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9050; /* above header (9001), disclaimer (9000), dialing (8000) */
+    padding: 1rem;
+    backdrop-filter: blur(3px);
+}
+
+.connconf-backdrop--fading {
+    animation: connconf-fade-out 0.3s ease forwards;
+}
+
+@keyframes connconf-fade-out {
+    to { opacity: 0; }
+}
+
+.connconf-modal {
+    background: #13132a;
+    border: 1px solid #2a2a50;
+    border-radius: 12px;
+    width: 100%;
+    max-width: 480px;
+    max-height: min(90vh, 90dvh);
+    overflow-y: auto;
+    padding: 1.5rem;
+    box-shadow:
+        0 0 0 1px #1a1a3a,
+        0 8px 40px rgba(0, 0, 0, 0.8),
+        0 0 30px rgba(157, 78, 221, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+    animation: connconf-slide-in 0.22s ease;
+}
+
+@keyframes connconf-slide-in {
+    from { opacity: 0; transform: translateY(-14px) scale(0.97); }
+    to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.connconf-header {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.connconf-logo {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: #9d4edd;
+}
+
+.connconf-title {
+    font-size: 1rem;
+    color: #c8d3f5;
+    font-weight: 600;
+}
+
+/* ── Profile cards ───────────────────────────────────────────────────── */
+
+/* The fieldset removes default browser styling */
+.connconf-profiles {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+    border: none;
+    padding: 0;
+    margin: 0;
+}
+
+.connconf-profiles-legend {
+    /* Visually hidden — the modal title serves as the group label */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+
+/* The card is a <label> wrapping a hidden radio input.
+   Clicking anywhere on the card (including child text) triggers the radio,
+   which the browser guarantees is exclusive within the group. */
+.connconf-card {
+    background: #0d0d1a;
+    border: 2px solid #2a2a50;
+    border-radius: 8px;
+    padding: 0.9rem;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    user-select: none;
+}
+
+.connconf-card:hover { border-color: #555; background: #111128; }
+
+/* Keyboard focus ring on the hidden radio bubbles up via :focus-within */
+.connconf-card:focus-within { border-color: #9d4edd; outline: 2px solid rgba(157,78,221,0.4); outline-offset: 1px; }
+
+/* Hide the native radio input visually — it's still focusable/interactive */
+.connconf-card-radio {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+}
+
+.connconf-card--selected {
+    border-color: #9d4edd;
+    background: #160e26;
+}
+
+.connconf-card-icon { font-size: 1.5rem; }
+
+.connconf-card-name {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #c8d3f5;
+}
+
+.connconf-card-note {
+    font-size: 0.75rem;
+    color: #7090c0;
+    line-height: 1.4;
+}
+
+/* ── Advanced section ────────────────────────────────────────────────── */
+
+.connconf-advanced {
+    border: 1px solid #2a2a50;
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.connconf-advanced-summary {
+    padding: 0.5rem 0.75rem;
+    font-size: 0.8rem;
+    color: #7090c0;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+}
+
+.connconf-advanced-summary::-webkit-details-marker { display: none; }
+.connconf-advanced-summary::before { content: '▶ '; font-size: 0.65rem; }
+.connconf-advanced[open] .connconf-advanced-summary::before { content: '▼ '; }
+
+.connconf-adv-body {
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    border-top: 1px solid #2a2a50;
+}
+
+.connconf-field-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.connconf-label {
+    font-size: 0.78rem;
+    color: #7090c0;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.connconf-select,
+.connconf-input {
+    background: #0d0d1a;
+    border: 1px solid #333;
+    border-radius: 5px;
+    color: #c8d3f5;
+    font-size: 0.82rem;
+    font-family: inherit;
+    padding: 0.35rem 0.55rem;
+    outline: none;
+    transition: border-color 0.15s;
+    width: 100%;
+}
+
+.connconf-select:focus,
+.connconf-input:focus { border-color: #9d4edd; }
+
+.connconf-textarea {
+    background: #0d0d1a;
+    border: 1px solid #333;
+    border-radius: 5px;
+    color: #c8d3f5;
+    font-size: 0.78rem;
+    font-family: 'Fira Code', 'Cascadia Code', monospace;
+    padding: 0.35rem 0.55rem;
+    outline: none;
+    resize: vertical;
+    transition: border-color 0.15s;
+    width: 100%;
+}
+
+.connconf-textarea:focus { border-color: #9d4edd; }
+
+.connconf-rdv-note {
+    font-size: 0.75rem;
+    color: #5a7a5a;
+    line-height: 1.4;
+    min-height: 1.2em;
+}
+
+.connconf-sqs-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+/* ── Actions ─────────────────────────────────────────────────────────── */
+
+.connconf-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.75rem;
+    padding-top: 0.25rem;
+    flex-wrap: wrap;
+}
+
+.connconf-btn {
+    padding: 0.5rem 1.1rem;
+    border-radius: 8px;
+    font-size: 0.87rem;
+    font-family: inherit;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.connconf-btn-cancel {
+    background: none;
+    border-color: #444;
+    color: #888;
+}
+
+.connconf-btn-cancel:hover {
+    border-color: #e74c3c;
+    color: #e74c3c;
+}
+
+.connconf-btn-connect {
+    background: #1e3a5f;
+    border-color: #4fa3e3;
+    color: #4fa3e3;
+}
+
+.connconf-btn-connect:hover {
+    background: #4fa3e3;
+    color: #0d0d1a;
+}
+
 /* ── Language selector ───────────────────────────────────────────────── */
 
 .lang-selector {
@@ -482,8 +654,6 @@ body {
 
 [dir=rtl] #header         { flex-direction: row-reverse; }
 [dir=rtl] #header-controls { flex-direction: row-reverse; }
-[dir=rtl] .tsw            { flex-direction: row-reverse; }
-[dir=rtl] .tsw-tooltip    { right: auto; left: 0; }
 [dir=rtl] .disclaimer-modal { text-align: right; }
 [dir=rtl] .disclaimer-affiliation {
     border-left: none;

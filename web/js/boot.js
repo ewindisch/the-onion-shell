@@ -19,23 +19,41 @@
 
     const CONFIG = { wasm: './osh.wasm.gz', debug: localStorage.getItem('osh-debug') === '1' };
 
+    // C3: Closure-private boot flag — cannot be pre-seeded by a content script.
+    // Set to true only when Go WASM calls _wasmReady() from inside the WASM boundary.
+    // assertSponsorPresent() checks this instead of window.__wanixReady.
+    let _wasmBooted = false;
+
     /** Shorthand — falls back to key if i18n not yet loaded. */
     function t(key, params) {
         return window.i18n ? window.i18n.t(key, params) : key;
     }
 
-    // ── Tamper detection ──────────────────────────────────────────────────────
-    // Queues warnings until the terminal is ready, then flushes them inline.
+    // ── Security event relay ──────────────────────────────────────────────────
+    // Queues security warnings until the terminal is ready, then flushes inline.
+    // Receives signals from SecurityMonitor (osh-security-signal) and Go WASM
+    // tamper detection (osh-tamper-detected).
 
     const _tamperQueue = [];
+
+    function _queueOrWrite(msg) {
+        if (term) { term.writeln(msg); } else { _tamperQueue.push(msg); }
+    }
+
+    document.addEventListener('osh-security-signal', function (ev) {
+        const d = ev.detail || {};
+        const grade = d.grade ?? 2;
+        const colors = ['\x1b[0;32m', '\x1b[1;33m', '\x1b[1;31m', '\x1b[1;31m'];
+        const labels = ['SECURE', 'NOTICE', 'DEGRADED', 'COMPROMISED'];
+        const msg = '\r\n' + (colors[grade] || '\x1b[1;31m') +
+            '[' + (labels[grade] || 'UNKNOWN') + '] ' + (d.type || '?') + ': ' +
+            (d.detail || '') + '\x1b[0m';
+        _queueOrWrite(msg);
+    });
+
     document.addEventListener('osh-tamper-detected', function () {
-        const msg = '\r\n\x1b[1;31m[WARN] Sponsor element tamper detected. ' +
-            'This may be a modified fork — verify the source at the official repository.\x1b[0m';
-        if (term) {
-            term.writeln(msg);
-        } else {
-            _tamperQueue.push(msg);
-        }
+        _queueOrWrite('\r\n\x1b[1;31m[COMPROMISED] T1: Sponsor element tamper detected. ' +
+            'This may be a modified fork — verify the source at the official repository.\x1b[0m');
     });
 
     // ── Terminal ──────────────────────────────────────────────────────────────
@@ -142,18 +160,9 @@
         });
     }
 
-    // ── Status widget ─────────────────────────────────────────────────────────
+    // ── SecurityMonitor ───────────────────────────────────────────────────────
 
-    let statusWidget = null;
-
-    function initStatusWidget() {
-        const header = document.getElementById('header-controls');
-        if (!header || !window.TorStatusWidget) return;
-        statusWidget = new window.TorStatusWidget(header);
-        statusWidget.onRefresh(async () => {
-            if (window.torBridge) await window.torBridge.newCircuit();
-        });
-    }
+    let monitor = null;
 
     // ── createPortConn ────────────────────────────────────────────────────────
     // Wraps a MessagePort with Promise-based read/write for Go WASM.
@@ -230,7 +239,8 @@
             config: CONFIG,
             _wasmReady() {
                 if (CONFIG.debug) console.log('[Boot] Wanix WASM ready');
-                window.__wanixReady = true;
+                _wasmBooted = true;           // C3: closure-private flag
+                window.__wanixReady = true;   // kept for test infrastructure
                 document.dispatchEvent(new Event('wanix-ready'));
             },
             _portConn(port) { return createPortConn(port); },
@@ -273,53 +283,74 @@
     }
 
     // ── loadWasm ──────────────────────────────────────────────────────────────
-    // Fetches the gzip-compressed WASM, decompresses via the native
-    // DecompressionStream API, then wraps the decompressed ReadableStream in a
-    // synthetic Response so instantiateStreaming can compile while streaming.
-    // This works on any HTTP server or IPFS gateway — no Content-Encoding
-    // metadata required.
+    // Compiles the gzip-compressed WASM in a Web Worker (fetch + decompress +
+    // WebAssembly.compileStreaming all happen off the main thread), then
+    // instantiates the pre-compiled module on the main thread.
+    //
+    // This prevents the DecompressionStream microtask pump and WASM compilation
+    // from starving the main-thread event loop and freezing the UI.
 
     async function loadWasm(path) {
-        const resp = await fetch(path);
-        if (!resp.ok) throw new Error(`Failed to fetch ${path}: ${resp.status}`);
-        const wasmResp = new Response(
-            resp.body.pipeThrough(new DecompressionStream('gzip')),
-            { headers: { 'Content-Type': 'application/wasm' } }
-        );
+        // ── Off-thread: fetch → decompress → compile ──────────────────────────
+        const absURL = new URL(path, document.baseURI).href;
+        const module = await new Promise((resolve, reject) => {
+            const worker = new Worker(
+                new URL('js/wasm-loader.js', document.baseURI)
+            );
+            worker.onmessage = ({ data }) => {
+                worker.terminate();
+                data.error ? reject(new Error(data.error)) : resolve(data.module);
+            };
+            worker.onerror = (e) => {
+                worker.terminate();
+                reject(new Error(e.message || 'Worker error'));
+            };
+            worker.postMessage({ url: absURL });
+        });
 
+        // ── Main thread: intercept Go output, then instantiate ────────────────
         // Intercept globalThis.fs.writeSync to capture all Go log/panic output.
         // wasm_exec.js routes both stdout and stderr through this single method.
-        // Use a single streaming TextDecoder so multi-byte characters split across
-        // consecutive writeSync calls are reassembled correctly instead of becoming U+FFFD.
+        // Use a streaming TextDecoder so multi-byte chars split across calls are
+        // reassembled correctly.
         const outputBuf = [];
         const decoder = new TextDecoder('utf-8', { fatal: false });
         const origWriteSync = globalThis.fs.writeSync.bind(globalThis.fs);
         globalThis.fs.writeSync = (fd, buf) => {
             outputBuf.push(decoder.decode(buf, { stream: true }));
-            // In debug mode mirror Go stdout/stderr to the browser console;
-            // in production swallow it (crash output is still captured in outputBuf
-            // and surfaced in the terminal UI if the kernel fails to start).
+            // Mirror to browser console in debug mode; swallow in production.
             if (CONFIG.debug) return origWriteSync(fd, buf);
             return buf.length;
         };
 
         let exitCode = null;
         const go = new Go();
-        // Override exit to capture the code and restore the original writeSync.
         go.exit = (code) => {
             exitCode = code;
             globalThis.fs.writeSync = origWriteSync;
-            // Flush any incomplete multi-byte sequence remaining in the decoder.
             const tail = decoder.decode();
             if (tail) outputBuf.push(tail);
             if (code !== 0) console.warn('[Kernel] exit code:', code);
         };
 
-        const { instance } = await WebAssembly.instantiateStreaming(wasmResp, go.importObject);
+        // C2: Freeze only the namespace containers in importObject.
+        // deepFreeze()ing the full tree can corrupt Go's closed-over _values/_ids tables.
+        Object.keys(go.importObject).forEach(ns => {
+            const v = go.importObject[ns];
+            if (v && (typeof v === 'object' || typeof v === 'function')) Object.freeze(v);
+        });
+        Object.freeze(go.importObject);
 
-        // Wrap go.run() inside an object so that `await loadWasm()` does NOT
-        // chase the inner Promise. An async function flattens a returned Promise,
-        // which would block until Go exits — exactly what we want to race against.
+        // Instantiation is fast — the module is already compiled.
+        // Note: WebAssembly.instantiate(Module, importObject) returns a
+        // WebAssembly.Instance directly, not {module, instance} like the
+        // buffer-source overload does.
+        const instance = await WebAssembly.instantiate(module, go.importObject);
+
+        // Freeze the WASM exports so JS cannot replace them after instantiation.
+        try { Object.freeze(instance.exports); } catch (_) {}
+
+        // Wrap go.run() so `await loadWasm()` does NOT chase the inner Promise.
         const exit = go.run(instance).then(() => ({
             code: exitCode ?? 0,
             output: outputBuf.join(''),
@@ -340,15 +371,56 @@
 
     // ── Snowflake dial ────────────────────────────────────────────────────────
 
-    async function dialSnowflake(wfs) {
+    // ── Sponsor gate ──────────────────────────────────────────────────────────
+    // Go WASM sets window.__oshSponsorOk() once the sponsor element is live.
+    // Fails closed: if the function is absent or returns false, the connection
+    // is refused.  The authoritative gate is the WASM-internal allocationGuard
+    // on cap/new/snowflake, which cannot be bypassed from JS.
+    //
+    // __wanixReady is checked first to ensure __oshSponsorOk was written by
+    // the running WASM instance, not pre-seeded by a content script before WASM
+    // started.  By the time __wanixReady is true, InitSponsor() has registered
+    // the real function and overwritten any earlier value.
+    function assertSponsorPresent() {
+        // C3: check closure-private _wasmBooted — cannot be pre-seeded by a content script.
+        if (!_wasmBooted) {
+            throw new Error('WASM not ready — cannot verify sponsor');
+        }
+        if (typeof window.__oshSponsorOk !== 'function' || !window.__oshSponsorOk()) {
+            throw new Error('sponsor element not present — connection refused');
+        }
+    }
+
+    async function dialSnowflake(wfs, userConfig) {
+        assertSponsorPresent();
+
         // Allocate cap
         const capNum = (await wfs.readText('cap/new/snowflake')).trim();
         const sfCapID = (await wfs.readText(`cap/${capNum}/id`)).trim();
 
         if (CONFIG.debug) console.log(`[Boot] Snowflake cap=${capNum} sfCapID=${sfCapID}`);
-        statusWidget?.setState('connecting');
+
+        // Apply user config before dialing
+        if (userConfig) {
+            const lines = [`rendezvous=${userConfig.rendezvous}`];
+            if (userConfig.rendezvous === 'sqs') {
+                if (userConfig.sqsQueue) lines.push(`sqs=${userConfig.sqsQueue}`);
+                if (userConfig.sqsCreds) lines.push(`sqscreds=${userConfig.sqsCreds}`);
+            }
+            if (userConfig.iceAddresses?.length) {
+                lines.push(`ice=${userConfig.iceAddresses.join(',')}`);
+            }
+            if (userConfig.max) lines.push(`max=${userConfig.max}`);
+            const configText = lines.join('\n') + '\n';
+            await wfs.writeFile(`cap/${capNum}/config`, new TextEncoder().encode(configText));
+        }
+
+        window.__oshUI?.setState?.('connecting');
         termWriteln(t('boot.dialing'));
 
+        // Re-check immediately before the dial command — closes the timing gap
+        // between the initial check and the async config-write operations above.
+        assertSponsorPresent();
         await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode('dial\n'));
 
         // Poll until connected
@@ -373,7 +445,7 @@
         termWriteln(t('boot.bootstrapping'));
 
         await window.torBridge.startBootstrap(sfCapID, ({ frac, msg }) => {
-            statusWidget?.setProgress(frac, msg);
+            window.__oshUI?.setProgress?.(frac, msg);
             onProgress?.(frac, msg);
             // Overwrite the last progress line (use CR to go to start of line)
             termWrite(`\r  ${msg.padEnd(60)}`);
@@ -383,7 +455,7 @@
         termWriteln(`\x1b[1;32m${t('boot.tor_connected')}\x1b[0m`);
 
         const circuitInfo = await window.torBridge.getCircuitInfo();
-        statusWidget?.setConnected(circuitInfo);
+        window.__oshUI?.setCircuit?.(circuitInfo);
     }
 
     // ── Interactive shell ─────────────────────────────────────────────────────
@@ -465,6 +537,15 @@
     // and prompts the user to accept/reject unknown or changed keys.
     // Returns Promise<bool> — true = accepted.
 
+    // P4: Hash hostnames before using them as localStorage keys so that
+    // osh-hostkeys does not store cleartext destination addresses.
+    // A passive observer with device access sees only SHA-256 digests, not
+    // the actual .onion addresses the user connected to.
+    async function hashHost(host) {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(host));
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
     async function promptHostKey(wfs, capNum, host) {
         const raw = await wfs.readText(`cap/${capNum}/hostkey`);
         const fields = {};
@@ -475,9 +556,10 @@
         const fp      = fields.sha256  ?? '(unknown)';
         const keyType = fields.type    ?? 'unknown';
 
+        const hostKey = await hashHost(host);
         let known = {};
         try { known = JSON.parse(localStorage.getItem('osh-hostkeys') || '{}'); } catch (_) {}
-        const stored = known[host];
+        const stored = known[hostKey];
 
         if (stored === fp) {
             termWriteln(`\x1b[2m${t('ssh.hostkey_known')}\x1b[0m`);
@@ -497,7 +579,7 @@
         termWrite('\r\n');
 
         if (accepted) {
-            known[host] = fp;
+            known[hostKey] = fp;
             localStorage.setItem('osh-hostkeys', JSON.stringify(known));
             termWriteln(`\x1b[2m${t('ssh.hostkey_accepted')}\x1b[0m`);
         }
@@ -732,7 +814,12 @@
 
         try {
             initTerminal();
-            initStatusWidget();
+
+            // Instantiate SecurityMonitor immediately so event listeners are live
+            // before any other code runs.  Full scan happens after i18nReady.
+            if (window.SecurityMonitor) {
+                monitor = new window.SecurityMonitor(window.__oshCaps);
+            }
 
             // Wait for i18n to be ready before writing any localised strings
             await window.i18nReady;
@@ -744,22 +831,65 @@
             termWriteln(`\x1b[1;35m${t('boot.title')}\x1b[0m`);
             termWriteln(`${t('boot.initializing')}\n`);
 
-            // Wait for Arti WASM
+            // ── Show disclaimer immediately (no heavy assets needed) ──────────
+            const accepted = await window.showDisclaimer();
+            if (!accepted) {
+                termWriteln(`\r\n\x1b[1;33m${t('boot.declined')}\x1b[0m`);
+                window.__oshUI?.setState?.('idle');
+                await dialing.dismiss();
+                return;
+            }
+
+            // ── Security environment scan ─────────────────────────────────────
+            // Run before the kernel loads so any T1/T2/T4/T5 issues are visible
+            // in the terminal before heavy assets download.
+            if (monitor) {
+                dialing.step('security');
+                const grade = await monitor.scan();
+                window.__oshUI?.setGrade?.(grade, monitor.gradeLabel(), null);
+                // Start random-jitter heartbeat (15–45 s) for ongoing monitoring.
+                monitor.startHeartbeat();
+            }
+
+            // ── Start kernel loading NOW, in parallel with the config modal ───
+            // The 42 MB Go WASM is the heaviest asset on the page. Starting the
+            // fetch + decompression + compilation here means the browser works
+            // through it while the user is reading and choosing their connection
+            // method, eliminating the otherwise-unavoidable frozen-page period
+            // that would otherwise follow the config modal.
+            termWriteln(t('boot.loading_kernel'));
+            createWanixInstance();
+            const kernelLoadPromise = loadWasm(CONFIG.wasm); // non-blocking
+
+            // ── Show connection config modal (step: config) ───────────────────
+            // Shown immediately while the kernel loads in the background.
+            // By the time the user clicks Connect, the kernel is typically ready.
+            dialing.step('config');
+            const userConfig = await window.showConnectionConfig();
+            if (!userConfig) {
+                termWriteln(`\r\n\x1b[1;33m${t('boot.declined')}\x1b[0m`);
+                window.__oshUI?.setState?.('idle');
+                await dialing.dismiss();
+                return;
+            }
+
+            // ── Wait for Arti — should be done by now ─────────────────────────
+            // arti-init.js started loading on page load; typical load time is
+            // well under the time the user spends reading disclaimer + config.
             if (!window.arti) {
-                await waitFor(() => window.arti, 'arti-ready', 10_000);
+                const ok = await waitFor(() => window.arti, 'arti-ready', 30_000);
+                if (!ok) throw new Error('Arti WASM did not load within 30 s');
             }
             dialing.step('arti');
 
-            // Wait for TorBridge
             if (!window.torBridge?.artiBridge) {
-                await waitFor(() => window.torBridge?.artiBridge, 'torbridge-ready', 5_000);
+                const ok = await waitFor(() => window.torBridge?.artiBridge, 'torbridge-ready', 10_000);
+                if (!ok) throw new Error('TorBridge did not initialise within 10 s');
             }
 
-            // Load Wanix WASM
-            termWriteln(t('boot.loading_kernel'));
+            // ── Wait for kernel (often already done) ──────────────────────────
             dialing.step('kernel');
-            const instance = createWanixInstance();
-            const { exit: wasmExit } = await loadWasm(CONFIG.wasm);
+            const { exit: wasmExit } = await kernelLoadPromise;
 
             // Wait for wanix-ready; fail immediately if the WASM process exits
             // before signalling ready (e.g. Go panic / log.Fatal at startup).
@@ -790,18 +920,14 @@
             // Set up VFS handle
             await setupVFS();
 
-            // Show disclaimer on first visit; abort if user declines
-            const accepted = await window.showDisclaimer();
-            if (!accepted) {
-                termWriteln(`\r\n\x1b[1;33m${t('boot.declined')}\x1b[0m`);
-                statusWidget?.setState('idle');
-                await dialing.dismiss();
-                return;
-            }
+            // Wire the header refresh button to newCircuit (now that WASM is up).
+            window.__oshUI?.onRefresh?.(async () => {
+                if (window.torBridge) await window.torBridge.newCircuit();
+            });
 
             // Dial Snowflake then bootstrap Tor
             dialing.step('snowflake');
-            const { sfCapID } = await dialSnowflake(window.__wfs);
+            const { sfCapID } = await dialSnowflake(window.__wfs, userConfig);
 
             dialing.step('bootstrap');
             await bootstrapTor(sfCapID, (frac, msg) => dialing.progress(frac, msg));
@@ -817,7 +943,7 @@
             const msg = err.message || String(err);
             dialing?.error(msg);
             termWriteln(`\r\n\x1b[1;31m${t('boot.error', { msg })}\x1b[0m`);
-            statusWidget?.setError(msg);
+            window.__oshUI?.setState?.('error');
             console.error('[Boot] fatal:', err);
         }
     }

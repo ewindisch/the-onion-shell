@@ -1,3 +1,28 @@
+// ── Native function capture ───────────────────────────────────────────────────
+// Captured synchronously before any other script runs so SecurityMonitor can
+// compare later values to these originals for T1/T4 integrity checks.
+// Also wraps Element.prototype.attachShadow so Go WASM can use the real native
+// even if a later extension patches it (H4 fix).
+(function () {
+    var _natives = {};
+    try { _natives.fetch              = window.fetch; }                catch (_) {}
+    try { _natives.xhrOpen            = XMLHttpRequest.prototype.open; } catch (_) {}
+    try { _natives.WebSocket          = window.WebSocket; }            catch (_) {}
+    try { _natives.RTCPeerConnection  = window.RTCPeerConnection; }    catch (_) {}
+    try { _natives.cryptoImportKey    = window.crypto && window.crypto.subtle &&
+                                        window.crypto.subtle.importKey; } catch (_) {}
+    try { _natives.attachShadow       = Element.prototype.attachShadow; } catch (_) {}
+    window.__oshNatives = _natives;
+
+    // Expose a stable attachShadow wrapper that always calls the captured native.
+    // Go reads window.__NativeAS to create shadow roots safely.
+    if (typeof _natives.attachShadow === 'function') {
+        window.__NativeAS = function (el, init) {
+            return _natives.attachShadow.call(el, init);
+        };
+    }
+}());
+
 // ── MutationObserver registry ─────────────────────────────────────────────────
 // Runs before any other script so every MO created by page scripts is captured.
 // WASM reads window.__moRegistry to audit pre-existing observers that may be
@@ -102,6 +127,23 @@
     caps.ok = failures.length === 0;
 
     window.__oshCaps = caps;
+
+    // Relocate first-IIFE globals under __oshCaps to reduce top-level fingerprint
+    // surface.  Go WASM reads window.__oshCaps._mo/_reg/_natives/_as instead.
+    if (typeof window.__NativeMO !== 'undefined') {
+        caps._mo  = window.__NativeMO;
+        caps._reg = window.__moRegistry || [];
+        try { delete window.__NativeMO;   } catch (_) {}
+        try { delete window.__moRegistry; } catch (_) {}
+    }
+    if (typeof window.__oshNatives !== 'undefined') {
+        caps._natives = window.__oshNatives;
+        try { delete window.__oshNatives; } catch (_) {}
+    }
+    if (typeof window.__NativeAS !== 'undefined') {
+        caps._as = window.__NativeAS;
+        try { delete window.__NativeAS;   } catch (_) {}
+    }
 
     if (caps.ok) return; // all good — proceed normally
 

@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0d0d1a">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://snowflake-broker.torproject.net; style-src 'self'; img-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:; style-src 'self'; img-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
     <meta http-equiv="X-Content-Type-Options" content="nosniff">
     <meta http-equiv="X-Frame-Options" content="DENY">
     <meta http-equiv="Referrer-Policy" content="no-referrer">
@@ -66,14 +66,17 @@
     <!-- Language selector widget -->
     <script src="js/lang-selector.js"></script>
 
-    <!-- Status widget -->
-    <script src="js/status-widget.js"></script>
+    <!-- Security monitor (T1/T2/T4/T5 checks, grade meter) -->
+    <script src="js/security-monitor.js"></script>
 
     <!-- Tor Bridge (Go <-> Rust coordination) -->
     <script src="js/tor-bridge.js"></script>
 
     <!-- Disclaimer modal (first-load notice, gates Tor connection) -->
     <script src="js/disclaimer.js"></script>
+
+    <!-- Connection config modal (shown before each connection attempt) -->
+    <script src="js/connection-config.js"></script>
 
     <!-- Dialing modal (AOL-style boot progress, wraps connection sequence) -->
     <script src="js/dialing.js"></script>

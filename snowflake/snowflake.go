@@ -32,6 +32,17 @@ import (
 	"tractor.dev/wanix/vfs/pipe"
 )
 
+// allocationGuard, if set, is called before each new snowflake capability is
+// allocated.  Returning false blocks the allocation with ErrSponsorRequired.
+// Wired by the main package (sponsor.go) so the check runs inside WASM,
+// independent of any JS-layer gate that could be bypassed.
+var allocationGuard func() bool
+
+// SetAllocationGuard registers a guard function that must return true for
+// cap/new/snowflake to succeed.  Call once at init; not goroutine-safe after
+// the first allocation.
+func SetAllocationGuard(fn func() bool) { allocationGuard = fn }
+
 // Status constants for the snowflake connection
 const (
 	StatusDisconnected = "disconnected"
@@ -66,9 +77,15 @@ type Resource struct {
 	mu sync.RWMutex
 }
 
+// ErrSponsorRequired is returned when the allocation guard rejects the request.
+var ErrSponsorRequired = fmt.Errorf("snowflake: sponsor element not present")
+
 // Allocator returns a capability allocator for snowflake resources
 func Allocator() cap.Allocator {
 	return func(r *cap.Resource) (cap.Mounter, error) {
+		if allocationGuard != nil && !allocationGuard() {
+			return nil, ErrSponsorRequired
+		}
 		capID := fmt.Sprintf("sf%d", atomic.AddUint64(&sfCounter, 1))
 		sf := &Resource{
 			config:   DefaultConfig(),
@@ -91,9 +108,9 @@ func Allocator() cap.Allocator {
 
 		r.Extra["config"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
 			sf.mu.RLock()
-			configStr := fmt.Sprintf("broker=%s\nmax=%d\n", sf.config.BrokerURL, sf.config.Max)
+			snapshot := []byte(renderConfig(sf.config))
 			sf.mu.RUnlock()
-			return fskit.Entry(name, 0644, []byte(configStr)).Open(".")
+			return &configFile{sf: sf, name: name, snapshot: snapshot}, nil
 		})
 
 		r.Extra["data"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
@@ -136,6 +153,14 @@ func (sf *Resource) dial() error {
 		KeepLocalAddresses: sf.config.KeepLocalAddresses,
 		Max:                sf.config.Max,
 		UTLSClientID:       sf.config.UTLSClientID,
+	}
+	switch sf.config.RendezvousType {
+	case RendezvousAMP:
+		clientConfig.AmpCacheURL = AmpCacheURL
+	case RendezvousSQS:
+		clientConfig.SQSQueueURL = sf.config.SQSQueueURL
+		clientConfig.SQSCredsStr = sf.config.SQSCredsStr
+	// RendezvousDirect and "": use direct HTTPS (no additional fields needed)
 	}
 
 	transport, err := snowflake_client.NewSnowflakeClient(clientConfig)
@@ -293,6 +318,57 @@ func (f *dataFile) Write(p []byte) (int, error) {
 }
 
 func (f *dataFile) Close() error {
+	return nil
+}
+
+// configFile implements fs.File for reading/writing the Snowflake configuration.
+// A snapshot of the rendered config is taken at open time for reads.
+// Writes accumulate in a buffer; Close() parses and applies the new config.
+type configFile struct {
+	sf       *Resource
+	name     string
+	buf      []byte // write buffer
+	snapshot []byte // rendered config at open time, for reads
+	offset   int    // read position in snapshot
+}
+
+func (f *configFile) Stat() (fs.FileInfo, error) {
+	return fskit.Entry(f.name, 0644), nil
+}
+
+func (f *configFile) Read(p []byte) (int, error) {
+	if f.offset >= len(f.snapshot) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.snapshot[f.offset:])
+	f.offset += n
+	return n, nil
+}
+
+func (f *configFile) Write(p []byte) (int, error) {
+	f.buf = append(f.buf, p...)
+	return len(p), nil
+}
+
+func (f *configFile) Close() error {
+	if len(f.buf) == 0 {
+		return nil // read-only open; nothing to apply
+	}
+	return applyConfigText(f.sf, string(f.buf))
+}
+
+// applyConfigText parses text and atomically applies the result to sf.config.
+func applyConfigText(sf *Resource, text string) error {
+	c, err := parseConfigText(text)
+	if err != nil {
+		return err
+	}
+	if c.RendezvousType == RendezvousSQS && c.SQSQueueURL == "" {
+		return fmt.Errorf("rendezvous=sqs requires sqs=<queue-url>")
+	}
+	sf.mu.Lock()
+	sf.config = c
+	sf.mu.Unlock()
 	return nil
 }
 

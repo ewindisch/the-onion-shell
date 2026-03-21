@@ -58,7 +58,7 @@ const PRECACHE_URLS = [
   SW_BASE + 'js/lang-selector.js',
   SW_BASE + 'js/boot.js',
   SW_BASE + 'js/disclaimer.js',
-  SW_BASE + 'js/status-widget.js',
+  SW_BASE + 'js/security-monitor.js',
   SW_BASE + 'locales/en.json',
   SW_BASE + 'locales/zh.json',
   SW_BASE + 'locales/fa.json',

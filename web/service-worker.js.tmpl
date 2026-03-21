@@ -41,42 +41,34 @@ const RUNTIME_NAME  = `osh-runtime-${CACHE_VERSION}`;
 // full absolute URLs.  This makes the SW work correctly when served from a
 // sub-path (e.g. IPFS: /ipfs/<CID>/) as well as from the origin root (/).
 const SW_BASE = new URL('.', self.location).href; // always ends with '/'
+// Path prefix stripped when computing root-relative keys for INTEGRITY_MAP.
+const SW_BASE_PATH = new URL(SW_BASE).pathname;   // e.g. '/' or '/ipfs/Qm.../'
 
-/** All static assets to precache on PWA install. */
-const PRECACHE_URLS = [
-  SW_BASE,
-  SW_BASE + 'index.html',
-  SW_BASE + 'manifest.json',
-  SW_BASE + 'css/style.css',
-  SW_BASE + 'css/xterm.min.css',
-  SW_BASE + 'wasm_exec.js',
-  SW_BASE + 'js/compat.js',
-  SW_BASE + 'js/i18n.js',
-  SW_BASE + 'js/arti-init.js',
-  SW_BASE + 'js/dir-cache-init.js',
-  SW_BASE + 'js/sw-register.js',
-  SW_BASE + 'js/lang-selector.js',
-  SW_BASE + 'js/boot.js',
-  SW_BASE + 'js/disclaimer.js',
-  SW_BASE + 'js/security-monitor.js',
-  SW_BASE + 'locales/en.json',
-  SW_BASE + 'locales/zh.json',
-  SW_BASE + 'locales/fa.json',
-  SW_BASE + 'locales/ckb.json',
-  SW_BASE + 'locales/kmr.json',
-  SW_BASE + 'locales/ru.json',
-  SW_BASE + 'js/tor-bridge.js',
-  SW_BASE + 'js/tor-bridge-module.js',
-  SW_BASE + 'js/tor-dir-cache.js',
-  SW_BASE + 'js/dialing.js',
-  SW_BASE + 'js/wanix-handle.bundle.js',
-  SW_BASE + 'js/xterm.min.js',
-  SW_BASE + 'js/xterm-addon-fit.min.js',
-  SW_BASE + 'js/xterm-addon-webgl.min.js',
-  SW_BASE + 'arti-pkg/arti_bridge.js',
-  SW_BASE + 'arti-pkg/arti_bridge_bg.wasm.gz',   // ~3.5 MB (gzip of 21 MB)
-  SW_BASE + 'osh.wasm.gz',                        // ~8.3 MB (gzip of 42 MB)
-];
+// {{GENERATED_BLOCK}}
+
+// ─── T3: Integrity verification ──────────────────────────────────────────────
+
+/**
+ * Verifies that a network response body matches the expected SHA-256 hash.
+ * Called before caching to prevent cache poisoning (T3 defence).
+ * @param {string}   path     - Root-relative path, used only for logging.
+ * @param {Response} response - Will be cloned before reading (original untouched).
+ * @param {string}   expected - Expected digest in "sha256-<base64>" format.
+ * @returns {Promise<boolean>}
+ */
+async function verifyIntegrity(path, response, expected) {
+  try {
+    const buf   = await response.clone().arrayBuffer();
+    const hash  = await crypto.subtle.digest('SHA-256', buf);
+    const bytes = new Uint8Array(hash);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return 'sha256-' + btoa(bin) === expected;
+  } catch (e) {
+    console.error('[SW] verifyIntegrity error for', path, e);
+    return false; // fail closed
+  }
+}
 
 // ─── Install ─────────────────────────────────────────────────────────────────
 
@@ -136,10 +128,21 @@ self.addEventListener('fetch', (event) => {
         return cached;
       }
       // Cache miss — fetch from network and store in runtime cache.
-      return fetch(event.request).then((response) => {
+      return fetch(event.request).then(async (response) => {
         // Only cache successful, non-opaque responses.
         if (!response || response.status !== 200 || response.type !== 'basic') {
           return response;
+        }
+        // T3: verify integrity before caching to prevent cache poisoning.
+        const relPath = url.pathname.startsWith(SW_BASE_PATH)
+          ? url.pathname.slice(SW_BASE_PATH.length) || 'index.html'
+          : null;
+        if (relPath && INTEGRITY_MAP[relPath]) {
+          const ok = await verifyIntegrity(relPath, response, INTEGRITY_MAP[relPath]);
+          if (!ok) {
+            console.error('[SW] Integrity check FAILED for', relPath);
+            return new Response('Integrity check failed: ' + relPath, { status: 421 });
+          }
         }
         const cloned = response.clone();
         caches.open(RUNTIME_NAME).then((cache) => cache.put(event.request, cloned));

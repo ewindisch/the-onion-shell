@@ -1,5 +1,15 @@
 package snowflake
 
+// Rendezvous type constants for Config.RendezvousType.
+const (
+	RendezvousDirect = "direct" // Direct HTTPS to broker (works on unrestricted networks)
+	RendezvousAMP    = "amp"    // AMP cache fronting via cdn.ampproject.org (works in many censored regions)
+	RendezvousSQS    = "sqs"    // AWS SQS queue rendezvous (most effective against GFW/China)
+)
+
+// AmpCacheURL is the CDN used for AMP cache rendezvous.
+const AmpCacheURL = "https://cdn.ampproject.org/"
+
 // Config represents Snowflake client configuration
 type Config struct {
 	BrokerURL          string
@@ -8,24 +18,29 @@ type Config struct {
 	KeepLocalAddresses bool
 	Max                int
 	UTLSClientID       string // Leave empty for WASM (browser handles TLS)
+	RendezvousType     string // "direct", "amp", or "sqs"
+	SQSQueueURL        string // used when RendezvousType == "sqs"
+	SQSCredsStr        string // base64 AWS credentials, used when RendezvousType == "sqs"
 }
 
 // DefaultConfig returns a default Snowflake configuration for WASM/browser contexts.
-// Domain fronting is disabled by default because CORS restrictions prevent it
-// from working from localhost. In production, deploy to a domain to enable fronting.
+// Uses AMP cache rendezvous by default — works in most censored regions without
+// embedded credentials. For China/GFW, switch to RendezvousSQS with a valid SQS queue.
 func DefaultConfig() Config {
 	return Config{
 		BrokerURL:    "https://snowflake-broker.torproject.net/",
-		FrontDomains: []string{}, // Empty = no domain fronting (works from localhost)
+		FrontDomains: []string{},
 		ICEAddresses: []string{
 			"stun:stun.l.google.com:19302",
 			"stun:stun.voip.blackberry.com:3478",
 			"stun:stun.altar.com.pl:3478",
 			"stun:stun.antisip.com:3478",
 			"stun:stun.bluesip.net:3478",
+			"stun:stun.cloudflare.com:443",
 		},
 		KeepLocalAddresses: false,
 		Max:                2,
-		UTLSClientID:       "", // Empty for WASM - browser handles TLS
+		UTLSClientID:       "",
+		RendezvousType:     RendezvousAMP,
 	}
 }

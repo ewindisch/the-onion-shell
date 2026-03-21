@@ -20,7 +20,7 @@
     'use strict';
 
     // Steps in order — each becomes active as boot progresses.
-    const STEP_KEYS = ['init', 'arti', 'kernel', 'snowflake', 'bootstrap', 'connected'];
+    const STEP_KEYS = ['init', 'config', 'arti', 'kernel', 'snowflake', 'bootstrap', 'connected'];
 
     // Spinner frames cycling on the active step icon.
     const SPINNER = ['◌', '◔', '◑', '◕'];
@@ -39,6 +39,7 @@
     // Step key → i18n label key mapping (used for re-labelling on locale change)
     const STEP_LABELS = [
         ['init',      'dialing.step_init'],
+        ['config',    'dialing.step_config'],
         ['arti',      'dialing.step_arti'],
         ['kernel',    'dialing.step_kernel'],
         ['snowflake', 'dialing.step_snowflake'],
@@ -229,10 +230,16 @@
             }
             return new Promise((resolve) => {
                 this._backdrop.classList.add('dialing-backdrop--fading');
-                this._backdrop.addEventListener('animationend', () => {
+                let done = false;
+                const cleanup = () => {
+                    if (done) return;
+                    done = true;
                     this._backdrop.remove();
                     resolve();
-                }, { once: true });
+                };
+                this._backdrop.addEventListener('animationend', cleanup, { once: true });
+                // Fallback: if animationend never fires (prefers-reduced-motion), clean up anyway.
+                setTimeout(cleanup, 350);
             });
         }
     }

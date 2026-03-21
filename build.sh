@@ -130,6 +130,14 @@ for (const src of targets) {
 Promise.all(jobs).catch(e => { console.error(e); process.exit(1); });
 COMPRESS_EOF
 
+
+# 8. Hash all web assets and bake PRECACHE_URLS + INTEGRITY_MAP into service-worker.js,
+#    then inject integrity= attributes into index.html (T3 supply-chain defence).
+echo ""
+echo ">>> Running build-web (hash generation + SRI injection)..."
+cd "$SCRIPT_DIR"
+GOOS="" GOARCH="" /usr/lib/go-1.23/bin/go run ./cmd/build-web "$WEB_DIR"
+
 echo ""
 echo "=== Build Complete ==="
 echo ""

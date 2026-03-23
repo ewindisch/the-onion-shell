@@ -60,7 +60,7 @@
  * result is visible before style.css is parsed.
  *
  * Hard failures abort the boot sequence and prevent heavy asset downloads
- * (osh.wasm ~42 MB, arti_bridge_bg.wasm ~21 MB).
+ * (osh.wasm and arti_bridge_bg.wasm are large; served gzip-compressed).
  *
  * Soft failures are recorded but do not block boot — they only affect
  * optional features (offline caching, disclaimer cookie).

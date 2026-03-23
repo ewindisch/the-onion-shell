@@ -21,16 +21,24 @@ import (
 // Read-ahead buffering: we always request at least 4096 bytes from JS to avoid
 // per-byte round trips over Tor (the Go SSH version exchange reads 1 byte at a time).
 type artiConn struct {
-	jsConn js.Value
-	rbuf   []byte // read-ahead buffer
+	jsConn  js.Value
+	rbuf    []byte // read-ahead buffer
+	connKey string // key in window.__artiConns
 }
 
 // WrapArtiConnAsNetConn wraps the JS stream at window.__artiConns[connId] as a net.Conn.
 // Call artiBridge.expose_connection(connId) from JS before calling this.
-func WrapArtiConnAsNetConn(connId float64) net.Conn {
+func WrapArtiConnAsNetConn(connId float64) (net.Conn, error) {
+	registry := js.Global().Get("__artiConns")
+	if registry.IsUndefined() || registry.IsNull() {
+		return nil, fmt.Errorf("__artiConns not available")
+	}
 	key := strconv.FormatInt(int64(connId), 10)
-	jsConn := js.Global().Get("__artiConns").Get(key)
-	return &artiConn{jsConn: jsConn}
+	jsConn := registry.Get(key)
+	if jsConn.IsUndefined() || jsConn.IsNull() {
+		return nil, fmt.Errorf("arti conn %s not found", key)
+	}
+	return &artiConn{jsConn: jsConn, connKey: key}, nil
 }
 
 // awaitPromise blocks the goroutine until the JS Promise resolves or rejects.
@@ -168,6 +176,11 @@ func (c *artiConn) Close() (err error) {
 	}()
 	promise := c.jsConn.Call("close")
 	_, err = awaitPromise(promise)
+	// Remove from global registry to prevent post-close access.
+	registry := js.Global().Get("__artiConns")
+	if !registry.IsUndefined() && !registry.IsNull() {
+		js.Global().Get("Reflect").Call("deleteProperty", registry, c.connKey)
+	}
 	return err
 }
 

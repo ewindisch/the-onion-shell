@@ -7,29 +7,35 @@
  *   T4  Network Interference — RTCPeerConnection integrity
  *   T5  Environment Fingerprinting — extension/automation tells
  *
- * It exports window.SecurityMonitor for boot.js to instantiate, and accepts
- * signals from Go WASM via instance.signal(type, detail).
+ * Scoring model:
+ *   - Continuous score 0.0–1.0, monotonically increasing per session.
+ *   - Each finding adds a weight (0.05–0.4) to the score, clamped to 1.0.
+ *   - Mapped to a green→yellow→red hue gradient via sqrt curve for display.
+ *   - No discrete labels — the color IS the indicator.
  *
- * Grade model (monotonically increasing per session):
- *   0  SECURE      — no anomalies detected
- *   1  NOTICE      — minor / expected deviation
- *   2  DEGRADED    — significant modification detected
- *   3  COMPROMISED — critical native replacement detected
+ * Log storage:
+ *   - Message table: Map<hash, {id, type, detail}> — deduplicated, bounded at 128.
+ *   - Ring buffer: [{msgId, ts}, ...] — fixed capacity (512), stores individual
+ *     occurrences with timestamps.  Each entry is ~12 bytes (index + timestamp).
  */
 
 (function () {
     'use strict';
 
-    // ── Grade constants ───────────────────────────────────────────────────────
+    // ── Finding weights ──────────────────────────────────────────────────────
+    // Each distinct finding adds this much to the score (once).
+    // Repeated detections of the same finding do NOT increase the score.
 
-    var GRADE_SECURE      = 0;
-    var GRADE_NOTICE      = 1;
-    var GRADE_DEGRADED    = 2;
-    var GRADE_COMPROMISED = 3;
+    var WEIGHT_NOTICE  = 0.05;  // informational (automation, extension env)
+    var WEIGHT_WARNING = 0.15;  // reference changed, still native
+    var WEIGHT_DANGER  = 0.35;  // replaced with non-native code
 
-    var GRADE_LABELS = ['SECURE', 'NOTICE', 'DEGRADED', 'COMPROMISED'];
+    // ── Ring buffer capacity ─────────────────────────────────────────────────
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
+    var RING_CAPACITY    = 512;
+    var MAX_MESSAGES     = 128;
+
+    // ── Helpers ──────────────────────────────────────────────────────────────
 
     function isNativeCode(fn) {
         if (typeof fn !== 'function') return false;
@@ -41,69 +47,100 @@
         }
     }
 
-    // ── SecurityMonitor ───────────────────────────────────────────────────────
-
-    function SecurityMonitor(caps) {
-        // caps = window.__oshCaps, may be undefined in degraded environments
-        this._caps = caps || {};
-        this._grade = GRADE_SECURE;
-        this._signals = [];
-        this._heartbeatTimer = null;
-
-        // Cached original natives from compat.js capture (moved under _caps)
-        this._orig = (caps && caps._natives) || {};
+    /** Simple string hash for message deduplication. */
+    function strHash(s) {
+        var h = 0;
+        for (var i = 0; i < s.length; i++) {
+            h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+        }
+        return h;
     }
 
-    // ── Public API ────────────────────────────────────────────────────────────
-
     /**
-     * Run a full scan. Returns the new grade (0–3).
+     * Map score (0–1) to CSS hsl hue.  Sqrt curve so the first finding
+     * visibly shifts off green; subsequent ones push toward red with
+     * diminishing marginal shift.
+     * score 0 → hue 120 (green), score 1 → hue 0 (red).
      */
+    function scoreToHue(score) {
+        return Math.round(120 * (1 - Math.sqrt(Math.min(score, 1))));
+    }
+
+    // ── SecurityMonitor ──────────────────────────────────────────────────────
+
+    function SecurityMonitor(caps) {
+        this._caps = caps || {};
+        this._score = 0;
+        this._heartbeatTimer = null;
+
+        // Cached original natives from compat.js capture
+        this._orig = (caps && caps._natives) || {};
+
+        // Deduplicated message table: hash → {id, type, detail, weight}
+        this._messages = new Map();
+        this._nextMsgId = 0;
+
+        // Set of message hashes that have already contributed to the score.
+        this._scored = new Set();
+
+        // Ring buffer of {msgId, ts} entries.
+        this._ring = new Array(RING_CAPACITY);
+        this._ringHead = 0;   // next write position
+        this._ringCount = 0;  // entries written (capped at RING_CAPACITY)
+    }
+
+    // ── Public API ───────────────────────────────────────────────────────────
+
+    /** Run a full scan. Returns the current score (0–1). */
     SecurityMonitor.prototype.scan = async function () {
         this._checkT1();
         await this._checkT2();
         this._checkT4();
         this._checkT5();
-        return this._grade;
+        return this._score;
     };
 
-    /**
-     * signal(type, detail) — called by Go WASM to report anomalies detected
-     * inside the WASM boundary (T1 prototype / MO registry checks, etc.).
-     * type: string  e.g. 'T1', 'T2', 'T4', 'T5'
-     * detail: string  human-readable description
-     */
+    /** External signal from Go WASM. */
     SecurityMonitor.prototype.signal = function (type, detail) {
-        var grade = GRADE_DEGRADED;
-        if (type === 'T1' || type === 'T4') grade = GRADE_COMPROMISED;
-        this._raise(grade, type, detail);
+        var weight = (type === 'T1' || type === 'T4') ? WEIGHT_DANGER : WEIGHT_WARNING;
+        this._raise(weight, type, detail);
+    };
+
+    /** Current score 0–1. */
+    SecurityMonitor.prototype.score = function () {
+        return this._score;
+    };
+
+    /** HSL hue for the current score (120=green, 0=red). */
+    SecurityMonitor.prototype.hue = function () {
+        return scoreToHue(this._score);
     };
 
     /**
-     * Return current grade (0–3).
+     * Return the log as an array of {ts, type, detail} in reverse
+     * chronological order, up to `limit` entries (default: all).
      */
-    SecurityMonitor.prototype.grade = function () {
-        return this._grade;
+    SecurityMonitor.prototype.log = function (limit) {
+        var n = Math.min(this._ringCount, RING_CAPACITY);
+        if (limit !== undefined && limit < n) n = limit;
+        var out = [];
+        for (var i = 0; i < n; i++) {
+            var idx = (this._ringHead - 1 - i + RING_CAPACITY) % RING_CAPACITY;
+            var entry = this._ring[idx];
+            if (!entry) break;
+            var msg = null;
+            // Resolve msgId back to message table
+            this._messages.forEach(function (v) {
+                if (v.id === entry.msgId) msg = v;
+            });
+            if (msg) {
+                out.push({ ts: entry.ts, type: msg.type, detail: msg.detail });
+            }
+        }
+        return out;
     };
 
-    /**
-     * Return grade label string.
-     */
-    SecurityMonitor.prototype.gradeLabel = function () {
-        return GRADE_LABELS[this._grade] || 'UNKNOWN';
-    };
-
-    /**
-     * Return copy of signal log.
-     */
-    SecurityMonitor.prototype.signals = function () {
-        return this._signals.slice();
-    };
-
-    /**
-     * Start random-interval heartbeat scans (T1 every tick, T2 occasionally).
-     * minMs/maxMs default to 15–45 s.
-     */
+    /** Start random-interval heartbeat scans. */
     SecurityMonitor.prototype.startHeartbeat = function (minMs, maxMs) {
         if (minMs === undefined) minMs = 15000;
         if (maxMs === undefined) maxMs = 45000;
@@ -113,7 +150,6 @@
             self._heartbeatTimer = setTimeout(function () {
                 self._checkT1();
                 self._checkT4();
-                // Run T2 (async, heavier) on ~1/3 of ticks
                 if (Math.random() < 0.33) {
                     self._checkT2().catch(function () {});
                 }
@@ -123,9 +159,6 @@
         scheduleNext();
     };
 
-    /**
-     * Stop heartbeat (e.g. on page unload).
-     */
     SecurityMonitor.prototype.stopHeartbeat = function () {
         if (this._heartbeatTimer !== null) {
             clearTimeout(this._heartbeatTimer);
@@ -133,90 +166,127 @@
         }
     };
 
-    // ── Internal ──────────────────────────────────────────────────────────────
+    // ── Backwards-compatible API (used by boot.js, sponsor.go) ───────────
 
-    SecurityMonitor.prototype._raise = function (grade, type, detail) {
-        // Grade is monotonically increasing.
-        if (grade > this._grade) {
-            this._grade = grade;
+    /** Map score to a 0–3 grade for callers that still use discrete grades. */
+    SecurityMonitor.prototype.grade = function () {
+        if (this._score <= 0)    return 0;
+        if (this._score <= 0.1)  return 1;
+        if (this._score <= 0.4)  return 2;
+        return 3;
+    };
+
+    SecurityMonitor.prototype.gradeLabel = function () {
+        var labels = ['OK', 'NOTICE', 'WARNING', 'DANGER'];
+        return labels[this.grade()];
+    };
+
+    // ── Internal ─────────────────────────────────────────────────────────────
+
+    SecurityMonitor.prototype._raise = function (weight, type, detail) {
+        var key = strHash(type + ':' + detail);
+
+        // Register message if new (bounded).
+        if (!this._messages.has(key)) {
+            if (this._messages.size >= MAX_MESSAGES) {
+                // Table full — reuse a generic overflow entry.
+                key = strHash('overflow');
+                if (!this._messages.has(key)) {
+                    this._messages.set(key, {
+                        id: this._nextMsgId++,
+                        type: type,
+                        detail: '(additional findings suppressed)',
+                        weight: WEIGHT_NOTICE,
+                    });
+                }
+            } else {
+                this._messages.set(key, {
+                    id: this._nextMsgId++,
+                    type: type,
+                    detail: detail,
+                    weight: weight,
+                });
+            }
         }
-        var entry = { type: type, grade: grade, detail: detail, ts: Date.now() };
-        this._signals.push(entry);
 
-        // Notify Go-owned header UI if available.
+        var msg = this._messages.get(key);
+
+        // Score increases only on first occurrence of each distinct finding.
+        if (!this._scored.has(key)) {
+            this._scored.add(key);
+            this._score = Math.min(this._score + msg.weight, 1.0);
+        }
+
+        // Append to ring buffer (every occurrence gets a timestamped entry).
+        this._ring[this._ringHead] = { msgId: msg.id, ts: Date.now() };
+        this._ringHead = (this._ringHead + 1) % RING_CAPACITY;
+        if (this._ringCount < RING_CAPACITY) this._ringCount++;
+
+        // Notify Go-owned header UI.
         try {
             if (window.__oshUI && typeof window.__oshUI.setGrade === 'function') {
-                window.__oshUI.setGrade(this._grade, GRADE_LABELS[this._grade], detail);
+                window.__oshUI.setGrade(
+                    this.grade(), this.gradeLabel(), detail);
             }
         } catch (_) {}
 
-        // Dispatch DOM event for boot.js tamper warning queue.
+        // Dispatch DOM event for boot.js warning queue.
         try {
             document.dispatchEvent(new CustomEvent('osh-security-signal', {
-                detail: entry,
+                detail: { type: type, grade: this.grade(), detail: detail, ts: Date.now() },
                 bubbles: false,
                 cancelable: false,
             }));
         } catch (_) {}
     };
 
-    // T1 — Runtime Tampering: compare live values to captured natives.
+    // ── T1: Runtime Tampering ────────────────────────────────────────────────
+
     SecurityMonitor.prototype._checkT1 = function () {
         var orig = this._orig;
+        var self = this;
 
-        // fetch
-        if (orig.fetch && window.fetch !== orig.fetch) {
-            this._raise(GRADE_COMPROMISED, 'T1',
-                'window.fetch has been replaced (extension or injected script).');
-        } else if (orig.fetch && !isNativeCode(window.fetch)) {
-            this._raise(GRADE_DEGRADED, 'T1',
-                'window.fetch does not report as native code.');
+        function checkRef(name, origRef, liveRef) {
+            if (!origRef) return;
+            if (liveRef === origRef) return;
+            if (isNativeCode(liveRef)) {
+                self._raise(WEIGHT_WARNING, 'T1',
+                    name + ' reference changed (still reports native).');
+            } else {
+                self._raise(WEIGHT_DANGER, 'T1',
+                    name + ' replaced with non-native code.');
+            }
         }
 
-        // XMLHttpRequest.open
-        if (orig.xhrOpen && XMLHttpRequest.prototype.open !== orig.xhrOpen) {
-            this._raise(GRADE_COMPROMISED, 'T1',
-                'XMLHttpRequest.prototype.open has been replaced.');
+        checkRef('window.fetch', orig.fetch, window.fetch);
+        checkRef('XMLHttpRequest.prototype.open', orig.xhrOpen,
+            XMLHttpRequest.prototype.open);
+        checkRef('window.WebSocket', orig.WebSocket, window.WebSocket);
+
+        if (orig.cryptoImportKey && window.crypto && window.crypto.subtle) {
+            checkRef('crypto.subtle.importKey', orig.cryptoImportKey,
+                window.crypto.subtle.importKey);
         }
 
-        // WebSocket
-        if (orig.WebSocket && window.WebSocket !== orig.WebSocket) {
-            this._raise(GRADE_COMPROMISED, 'T1',
-                'window.WebSocket has been replaced.');
-        }
-
-        // crypto.subtle.importKey
-        if (orig.cryptoImportKey &&
-            window.crypto && window.crypto.subtle &&
-            window.crypto.subtle.importKey !== orig.cryptoImportKey) {
-            this._raise(GRADE_COMPROMISED, 'T1',
-                'crypto.subtle.importKey has been replaced.');
-        }
-
-        // Element.prototype.attachShadow
-        if (orig.attachShadow &&
-            Element.prototype.attachShadow !== orig.attachShadow) {
-            this._raise(GRADE_COMPROMISED, 'T1',
-                'Element.prototype.attachShadow has been replaced.');
-        }
+        checkRef('Element.prototype.attachShadow', orig.attachShadow,
+            Element.prototype.attachShadow);
     };
 
-    // T2 — DOM/SW Injection: foreign script elements or unexpected service workers.
+    // ── T2: DOM/SW Injection ─────────────────────────────────────────────────
+
     SecurityMonitor.prototype._checkT2 = async function () {
-        // Foreign script elements (src outside current origin)
         var scripts = document.querySelectorAll('script[src]');
         var origin = window.location.origin;
         for (var i = 0; i < scripts.length; i++) {
             try {
                 var src = scripts[i].src;
                 if (src && !src.startsWith(origin) && !src.startsWith('blob:')) {
-                    this._raise(GRADE_DEGRADED, 'T2',
-                        'Foreign script element detected: ' + src.slice(0, 80));
+                    this._raise(WEIGHT_WARNING, 'T2',
+                        'Foreign script element: ' + src.slice(0, 80));
                 }
             } catch (_) {}
         }
 
-        // Unexpected service worker registrations
         if (navigator.serviceWorker) {
             try {
                 var regs = await navigator.serviceWorker.getRegistrations();
@@ -225,8 +295,8 @@
                     if (sw) {
                         var swUrl = sw.scriptURL || '';
                         if (swUrl && !swUrl.startsWith(origin)) {
-                            this._raise(GRADE_DEGRADED, 'T2',
-                                'Foreign service worker registered: ' + swUrl.slice(0, 80));
+                            this._raise(WEIGHT_WARNING, 'T2',
+                                'Foreign service worker: ' + swUrl.slice(0, 80));
                         }
                     }
                 }
@@ -234,34 +304,35 @@
         }
     };
 
-    // T4 — Network Interference: RTCPeerConnection integrity.
+    // ── T4: Network Interference ─────────────────────────────────────────────
+
     SecurityMonitor.prototype._checkT4 = function () {
         var orig = this._orig;
         if (!orig.RTCPeerConnection) return;
-        if (window.RTCPeerConnection !== orig.RTCPeerConnection) {
-            this._raise(GRADE_COMPROMISED, 'T4',
-                'RTCPeerConnection has been replaced — Snowflake transport may be intercepted.');
-        } else if (!isNativeCode(window.RTCPeerConnection)) {
-            this._raise(GRADE_DEGRADED, 'T4',
-                'RTCPeerConnection does not report as native code.');
+        if (window.RTCPeerConnection === orig.RTCPeerConnection) return;
+        if (isNativeCode(window.RTCPeerConnection)) {
+            this._raise(WEIGHT_WARNING, 'T4',
+                'RTCPeerConnection reference changed (still reports native).');
+        } else {
+            this._raise(WEIGHT_DANGER, 'T4',
+                'RTCPeerConnection replaced — Snowflake transport may be intercepted.');
         }
     };
 
-    // T5 — Environment Fingerprinting: extension/automation tells.
+    // ── T5: Environment Fingerprinting ───────────────────────────────────────
+
     SecurityMonitor.prototype._checkT5 = function () {
-        // chrome.runtime.id present → running inside a Chrome extension page
         try {
             if (window.chrome && window.chrome.runtime && window.chrome.runtime.id) {
-                this._raise(GRADE_NOTICE, 'T5',
-                    'Chrome extension environment detected (chrome.runtime.id present).');
+                this._raise(WEIGHT_NOTICE, 'T5',
+                    'Chrome extension environment detected.');
             }
         } catch (_) {}
 
-        // navigator.webdriver → Selenium / Playwright automation
         try {
             if (navigator.webdriver === true) {
-                this._raise(GRADE_NOTICE, 'T5',
-                    'Automated browser detected (navigator.webdriver = true).');
+                this._raise(WEIGHT_NOTICE, 'T5',
+                    'Automated browser detected (navigator.webdriver).');
             }
         } catch (_) {}
     };

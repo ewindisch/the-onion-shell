@@ -4,7 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0d0d1a">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:; style-src 'self'; img-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
+    <!-- CSP: connect-src allows https: broadly because Snowflake domain fronting
+         connects to arbitrary CDN hosts for censorship circumvention.  style-src
+         allows 'unsafe-inline' because xterm.js and shadow DOM chrome require
+         dynamic inline styles. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none';">
     <meta http-equiv="X-Content-Type-Options" content="nosniff">
     <meta http-equiv="X-Frame-Options" content="DENY">
     <meta http-equiv="Referrer-Policy" content="no-referrer">
@@ -21,6 +25,8 @@
          Sets window.__oshCaps; renders a blocking error and prevents boot
          if any hard requirement is missing. -->
     <script src="js/compat.js"></script>
+    <!-- WASM integrity hashes: must load before arti-init.js and boot.js -->
+    <script src="js/hashes.js"></script>
     <!-- i18n core: must be first script so window.i18nReady is available immediately -->
     <script src="js/i18n.js"></script>
 </head>
@@ -40,7 +46,18 @@
                 <!-- TorStatusWidget and lang selector mount here -->
             </div>
         </div>
+        <div id="tab-bar">
+            <button class="tab active" id="tab-shell">🧅 Shell</button>
+            <button class="tab" id="tab-browser">🌐 Browser</button>
+        </div>
         <div id="terminal"></div>
+        <div id="browser-panel" style="display:none">
+            <div id="browser-urlbar">
+                <input type="text" id="browser-url-input" placeholder="https://..." autocomplete="off" spellcheck="false">
+                <button id="browser-go">Go</button>
+            </div>
+            <canvas id="ladybird-canvas" tabindex="0"></canvas>
+        </div>
     <footer>
         <span id="footer-credit">The Onion Shell is a project of <a href="https://www.cyberdione.ai/">🌘 Cyberdione Labs</a> 2026.</span>
     </footer>
@@ -81,8 +98,14 @@
     <!-- Dialing modal (AOL-style boot progress, wraps connection sequence) -->
     <script src="js/dialing.js"></script>
 
+    <!-- SSH key persistence (encrypted IndexedDB) -->
+    <script src="js/ssh-keystore.js"></script>
+
     <!-- Wanix Boot -->
     <script src="js/boot.js"></script>
+
+    <!-- Ladybird browser tab (tab switching + lazy WASM load) -->
+    <script src="js/ladybird-tab.js"></script>
 
     <!-- PWA: Service Worker registration + opt-in update wiring.
          Placed last so all other scripts (status-widget.js etc.) have already

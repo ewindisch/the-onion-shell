@@ -52,7 +52,7 @@ const (
 )
 
 // sfCounter is a monotonically-increasing counter used to generate unique capIDs.
-var sfCounter uint64
+var sfCounter atomic.Uint64
 
 // Resource represents a snowflake capability instance
 type Resource struct {
@@ -86,7 +86,7 @@ func Allocator() cap.Allocator {
 		if allocationGuard != nil && !allocationGuard() {
 			return nil, ErrSponsorRequired
 		}
-		capID := fmt.Sprintf("sf%d", atomic.AddUint64(&sfCounter, 1))
+		capID := fmt.Sprintf("sf%d", sfCounter.Add(1))
 		sf := &Resource{
 			config:   DefaultConfig(),
 			status:   StatusDisconnected,
@@ -214,6 +214,7 @@ func (sf *Resource) startPump() {
 		return
 	}
 	go func() {
+		defer func() { recover() }() // prevent data pump panic from killing the kernel
 		buf := make([]byte, 32*1024)
 		for {
 			select {
@@ -244,16 +245,15 @@ func (sf *Resource) startPump() {
 // handing the connection to Arti so that only one goroutine reads from conn.
 func (sf *Resource) StopPump() {
 	sf.mu.Lock()
-	stopPump := sf.stopPump
-	sf.mu.Unlock()
-	if stopPump == nil {
+	defer sf.mu.Unlock()
+	if sf.stopPump == nil {
 		return
 	}
 	select {
-	case <-stopPump:
-		// already stopped
+	case <-sf.stopPump:
+		// already closed
 	default:
-		close(stopPump)
+		close(sf.stopPump)
 	}
 }
 
@@ -396,7 +396,7 @@ func (f *ctlFile) Close() error {
 	cmd := string(f.buf)
 	switch cmd {
 	case "dial", "dial\n":
-		go f.sf.dial() // Run dial in background
+		go func() { defer func() { recover() }(); f.sf.dial() }()
 	case "close", "close\n":
 		return f.sf.close()
 	default:

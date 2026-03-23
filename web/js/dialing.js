@@ -55,6 +55,8 @@
             this._progressWrap  = null;
             this._progressBar   = null;
             this._progressLabel = null;
+            this._cancelBtn     = null;
+            this._cancelResolve = null; // resolves the cancel promise
             this._spinnerTimer  = null;
             this._spinnerFrame  = 0;
             this._localeHandler = null;
@@ -123,6 +125,29 @@
             return this._fadeOut();
         }
 
+        /**
+         * Returns a Promise that rejects with Error('Cancelled') if the user
+         * clicks the Cancel button.  Use with Promise.race() to abort operations.
+         */
+        get cancelSignal() {
+            if (!this._cancelPromise) {
+                this._cancelPromise = new Promise((_, reject) => {
+                    this._cancelReject = () => reject(new Error('Cancelled'));
+                });
+            }
+            return this._cancelPromise;
+        }
+
+        /** Show the cancel button (call during cancellable phases). */
+        showCancel() {
+            if (this._cancelBtn) this._cancelBtn.style.display = '';
+        }
+
+        /** Hide the cancel button (call during non-cancellable phases). */
+        hideCancel() {
+            if (this._cancelBtn) this._cancelBtn.style.display = 'none';
+        }
+
         /** Force dismiss without the complete animation. Returns a Promise. */
         dismiss() {
             this._stopSpinner();
@@ -168,9 +193,18 @@
             progressWrap.appendChild(this._progressLabel);
             this._progressWrap = progressWrap;
 
+            // Cancel button (hidden initially, shown during cancellable phases)
+            const cancelBtn = el('button', 'dialing-cancel', t('dialing.cancel') || 'Cancel');
+            cancelBtn.style.display = 'none';
+            cancelBtn.addEventListener('click', () => {
+                if (this._cancelReject) this._cancelReject();
+            });
+            this._cancelBtn = cancelBtn;
+
             box.appendChild(boxTitle);
             box.appendChild(stepsEl);
             box.appendChild(progressWrap);
+            box.appendChild(cancelBtn);
 
             modal.appendChild(header);
             modal.appendChild(box);

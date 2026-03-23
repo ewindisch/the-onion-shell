@@ -5,8 +5,9 @@
  *   - Cache-First for all same-origin assets (HTML, JS, CSS, WASM)
  *   - Cross-origin requests pass through unchanged; WebRTC (Snowflake) is
  *     transparent to fetch events entirely and is never intercepted
- *   - On PWA install: precache all ~63 MB of assets so they are available
- *     offline immediately after install
+ *   - On PWA install: precache small assets (JS, CSS, HTML, locales) so they
+ *     are available offline immediately; large WASM binaries are deferred to
+ *     the runtime fetch handler to avoid double-fetching on first visit
  *   - On browser-only visit (no install): lazy-cache assets on first fetch,
  *     Cache-First on subsequent visits
  *   - Updates are opt-in: new SW waits until the user clicks "Update"
@@ -32,7 +33,7 @@
 
 // Bump CACHE_VERSION when any cached asset changes in a release.
 // This triggers a full cache replacement on next SW activation.
-// Note: bumping causes all ~63 MB to re-download — only bump when content changes.
+// Note: bumping causes all precached assets to re-download — only bump when content changes.
 const CACHE_VERSION = 'v3';
 const PRECACHE_NAME = `osh-precache-${CACHE_VERSION}`;
 const RUNTIME_NAME  = `osh-runtime-${CACHE_VERSION}`;
@@ -49,24 +50,36 @@ const SW_BASE_PATH = new URL(SW_BASE).pathname;   // e.g. '/' or '/ipfs/Qm.../'
 // ─── T3: Integrity verification ──────────────────────────────────────────────
 
 /**
- * Verifies that a network response body matches the expected SHA-256 hash.
- * Called before caching to prevent cache poisoning (T3 defence).
+ * Verifies that a network response body matches the expected SHA-256 hash
+ * and returns a fresh Response suitable for caching.
+ *
+ * Reads the body once into an ArrayBuffer, hashes it, and (if valid)
+ * constructs a new Response from the same buffer — avoids holding two
+ * copies of large compressed WASM files in memory simultaneously.
+ *
  * @param {string}   path     - Root-relative path, used only for logging.
- * @param {Response} response - Will be cloned before reading (original untouched).
+ * @param {Response} response - Body will be consumed; use the returned Response for caching.
  * @param {string}   expected - Expected digest in "sha256-<base64>" format.
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ok: boolean, response: Response}>}
  */
 async function verifyIntegrity(path, response, expected) {
   try {
-    const buf   = await response.clone().arrayBuffer();
+    const buf   = await response.arrayBuffer();
     const hash  = await crypto.subtle.digest('SHA-256', buf);
     const bytes = new Uint8Array(hash);
     let bin = '';
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return 'sha256-' + btoa(bin) === expected;
+    const ok = 'sha256-' + btoa(bin) === expected;
+    // Reconstruct a Response from the buffer so callers can cache it.
+    const rebuilt = new Response(buf, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+    return { ok, response: rebuilt };
   } catch (e) {
     console.error('[SW] verifyIntegrity error for', path, e);
-    return false; // fail closed
+    return { ok: false, response };
   }
 }
 
@@ -75,7 +88,20 @@ async function verifyIntegrity(path, response, expected) {
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(PRECACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then(async (cache) => {
+        for (const url of PRECACHE_URLS) {
+          let response = await fetch(url, { cache: 'no-store' });
+          const relPath = new URL(url).pathname.startsWith(SW_BASE_PATH)
+            ? new URL(url).pathname.slice(SW_BASE_PATH.length) || 'index.html'
+            : null;
+          if (relPath && INTEGRITY_MAP[relPath]) {
+            const result = await verifyIntegrity(relPath, response, INTEGRITY_MAP[relPath]);
+            if (!result.ok) throw new Error('[SW] Install integrity failed: ' + relPath);
+            response = result.response;
+          }
+          await cache.put(url, response);
+        }
+      })
       .then(() => {
         // Do NOT call self.skipWaiting() here — update is opt-in.
         // The new SW waits until the user explicitly triggers the update.
@@ -83,6 +109,7 @@ self.addEventListener('install', (event) => {
       })
       .catch((err) => {
         console.error('[SW] Precache failed:', err);
+        throw err;
       })
   );
 });
@@ -128,7 +155,7 @@ self.addEventListener('fetch', (event) => {
         return cached;
       }
       // Cache miss — fetch from network and store in runtime cache.
-      return fetch(event.request).then(async (response) => {
+      return fetch(event.request, { cache: 'no-store' }).then(async (response) => {
         // Only cache successful, non-opaque responses.
         if (!response || response.status !== 200 || response.type !== 'basic') {
           return response;
@@ -138,11 +165,15 @@ self.addEventListener('fetch', (event) => {
           ? url.pathname.slice(SW_BASE_PATH.length) || 'index.html'
           : null;
         if (relPath && INTEGRITY_MAP[relPath]) {
-          const ok = await verifyIntegrity(relPath, response, INTEGRITY_MAP[relPath]);
-          if (!ok) {
+          const result = await verifyIntegrity(relPath, response, INTEGRITY_MAP[relPath]);
+          if (!result.ok) {
             console.error('[SW] Integrity check FAILED for', relPath);
             return new Response('Integrity check failed: ' + relPath, { status: 421 });
           }
+          // verifyIntegrity consumed the original body; use the rebuilt response.
+          const rebuilt = result.response;
+          caches.open(RUNTIME_NAME).then((cache) => cache.put(event.request, rebuilt.clone()));
+          return rebuilt;
         }
         const cloned = response.clone();
         caches.open(RUNTIME_NAME).then((cache) => cache.put(event.request, cloned));

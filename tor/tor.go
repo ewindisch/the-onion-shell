@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -134,7 +135,7 @@ func (res *Resource) connect() error {
 	promise := res.torBridge.Call("connectToOnion", target)
 
 	// Handle promise resolution
-	done := make(chan struct{})
+	done := make(chan struct{}, 1)
 	var connID int
 	var connErr error
 
@@ -143,7 +144,10 @@ func (res *Resource) connect() error {
 		if len(args) > 0 {
 			connID = args[0].Int()
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer thenFunc.Release()
@@ -154,7 +158,10 @@ func (res *Resource) connect() error {
 		} else {
 			connErr = fmt.Errorf("unknown connection error")
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer catchFunc.Release()
@@ -178,7 +185,14 @@ func (res *Resource) connect() error {
 	res.mu.Unlock()
 
 	// Start read pump goroutine to continuously read from Arti
-	go res.readPump()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[tor] readPump panic (recovered): %v", r)
+			}
+		}()
+		res.readPump()
+	}()
 
 	return nil
 }
@@ -209,7 +223,7 @@ func (res *Resource) connectViaJsConn(sfCapID, onionAddr string) error {
 	bridge := res.torBridge
 	promise := bridge.Call("connectToOnionViaJsConn", jsConn, onionAddr)
 
-	done := make(chan struct{})
+	done := make(chan struct{}, 1)
 	var connID int
 	var connErr error
 
@@ -217,7 +231,10 @@ func (res *Resource) connectViaJsConn(sfCapID, onionAddr string) error {
 		if len(args) > 0 {
 			connID = args[0].Int()
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer thenFunc.Release()
@@ -228,7 +245,10 @@ func (res *Resource) connectViaJsConn(sfCapID, onionAddr string) error {
 		} else {
 			connErr = fmt.Errorf("unknown connection error")
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer catchFunc.Release()
@@ -249,12 +269,56 @@ func (res *Resource) connectViaJsConn(sfCapID, onionAddr string) error {
 	res.status = StatusConnected
 	res.mu.Unlock()
 
-	go res.readPump()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[tor] readPump panic (recovered): %v", r)
+			}
+		}()
+		res.readPump()
+	}()
 	return nil
 }
 
 // readPump continuously reads from Arti and buffers data
 func (res *Resource) readPump() {
+	// Allocate the signalling channel and js.Funcs once for the loop to avoid
+	// per-read GC pressure on this hot path.
+	done := make(chan struct{}, 1)
+	var data []byte
+	var readErr error
+
+	thenFunc := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) > 0 {
+			uint8Array := args[0]
+			length := uint8Array.Get("length").Int()
+			if length > 0 {
+				data = make([]byte, length)
+				js.CopyBytesToGo(data, uint8Array)
+			}
+		}
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	defer thenFunc.Release()
+
+	catchFunc := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) > 0 {
+			readErr = fmt.Errorf("%s", args[0].String())
+		} else {
+			readErr = fmt.Errorf("read error")
+		}
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+	defer catchFunc.Release()
+
 	for {
 		res.mu.RLock()
 		connID := res.connID
@@ -267,42 +331,15 @@ func (res *Resource) readPump() {
 			return
 		}
 
+		// Reset per-iteration state
+		data = nil
+		readErr = nil
+
 		// Call torBridge.read(connID, 4096)
 		promise := bridge.Call("read", connID, 4096)
-
-		done := make(chan struct{})
-		var data []byte
-		var readErr error
-
-		thenFunc := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-			if len(args) > 0 {
-				uint8Array := args[0]
-				length := uint8Array.Get("length").Int()
-				if length > 0 {
-					data = make([]byte, length)
-					js.CopyBytesToGo(data, uint8Array)
-				}
-			}
-			close(done)
-			return nil
-		})
-
-		catchFunc := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-			if len(args) > 0 {
-				readErr = fmt.Errorf("%s", args[0].String())
-			} else {
-				readErr = fmt.Errorf("read error")
-			}
-			close(done)
-			return nil
-		})
-
 		promise.Call("then", thenFunc).Call("catch", catchFunc)
 
 		<-done
-
-		thenFunc.Release()
-		catchFunc.Release()
 
 		if readErr != nil {
 			res.mu.Lock()
@@ -340,7 +377,7 @@ func (res *Resource) write(data []byte) (int, error) {
 	// Call torBridge.write(connID, data)
 	promise := bridge.Call("write", connID, jsArray)
 
-	done := make(chan struct{})
+	done := make(chan struct{}, 1)
 	var written int
 	var writeErr error
 
@@ -348,7 +385,10 @@ func (res *Resource) write(data []byte) (int, error) {
 		if len(args) > 0 {
 			written = args[0].Int()
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer thenFunc.Release()
@@ -359,7 +399,10 @@ func (res *Resource) write(data []byte) (int, error) {
 		} else {
 			writeErr = fmt.Errorf("write error")
 		}
-		close(done)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
 		return nil
 	})
 	defer catchFunc.Release()
@@ -386,11 +429,14 @@ func (res *Resource) close() error {
 		// Call torBridge.close(connID)
 		promise := bridge.Call("close", connID)
 
-		done := make(chan struct{})
+		done := make(chan struct{}, 1)
 		var closeErr error
 
 		thenFunc := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-			close(done)
+			select {
+			case done <- struct{}{}:
+			default:
+			}
 			return nil
 		})
 		defer thenFunc.Release()
@@ -399,7 +445,10 @@ func (res *Resource) close() error {
 			if len(args) > 0 {
 				closeErr = fmt.Errorf("%s", args[0].String())
 			}
-			close(done)
+			select {
+			case done <- struct{}{}:
+			default:
+			}
 			return nil
 		})
 		defer catchFunc.Release()
@@ -412,6 +461,8 @@ func (res *Resource) close() error {
 			return closeErr
 		}
 	}
+
+	res.dataBuf.Close()
 
 	res.mu.Lock()
 	res.connID = -1
@@ -507,7 +558,16 @@ func (f *ctlFile) Close() error {
 
 	switch cmd {
 	case "connect":
-		go f.res.connect() // Run connect in background
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[tor] connect panic (recovered): %v", r)
+				}
+			}()
+			if err := f.res.connect(); err != nil {
+				log.Printf("[tor] connect error: %v", err)
+			}
+		}() // Run connect in background
 	case "close":
 		return f.res.close()
 	default:

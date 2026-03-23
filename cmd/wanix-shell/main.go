@@ -32,7 +32,16 @@ import (
 
 func main() {
 	log.SetFlags(log.Lshortfile)
-	go InitSponsor()
+	sponsorReady := make(chan struct{})
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[sponsor] InitSponsor panic (recovered): %v", r)
+			}
+			close(sponsorReady)
+		}()
+		InitSponsor()
+	}()
 
 	inst := runtime.Instance()
 
@@ -79,11 +88,25 @@ func main() {
 	// Create port for API communication
 	inst.Set("createPort", js.FuncOf(func(this js.Value, args []js.Value) any {
 		ch := js.Global().Get("MessageChannel").New()
-		go api.PortResponder(inst.Call("_portConn", ch.Get("port1")), root)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[main] PortResponder (createPort) panic (recovered): %v", r)
+				}
+			}()
+			api.PortResponder(inst.Call("_portConn", ch.Get("port1")), root)
+		}()
 		return ch.Get("port2")
 	}))
 
-	go api.PortResponder(inst.Call("_portConn", inst.Get("_sys").Get("port1")), root)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[main] PortResponder (sys) panic (recovered): %v", r)
+			}
+		}()
+		api.PortResponder(inst.Call("_portConn", inst.Get("_sys").Get("port1")), root)
+	}()
 
 	// Optional 9p export
 	export9p := inst.Get("config").Get("export9p")
@@ -105,17 +128,25 @@ func main() {
 					break
 				}
 				go func() {
-					defer ch.Close()
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("9p export panic (recovered): %v", r)
+						}
+						ch.Close()
+					}()
 					srv := p9.NewServer(p9kit.Attacher(root.Namespace(), p9kit.WithMemAttrStore()))
 					if err := srv.Handle(ch, ch); err != nil {
 						log.Println("9p export:", err)
-						return
 					}
 				}()
 			}
 		}()
 	}
 
+	// Wait for InitSponsor to complete before signalling readiness to JS.
+	// Without this, boot.js can call assertSponsorPresent before sponsorLive
+	// is true, causing a spurious "sponsor element not present" error.
+	<-sponsorReady
 	inst.Call("_wasmReady")
 
 	debug := inst.Get("config").Get("debug9p")

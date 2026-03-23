@@ -4,7 +4,9 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall/js"
@@ -35,6 +37,7 @@ var (
 	_uiSetCircuitFn  js.Func
 	_uiSetGradeFn    js.Func
 	_uiOnRefreshFn   js.Func
+	_uiSetButtonFn   js.Func
 )
 
 // ── JS value references ───────────────────────────────────────────────────────
@@ -55,8 +58,9 @@ var (
 	statusLabelElem  js.Value // status label <span>
 	refreshBtnElem   js.Value // refresh button <button>
 	tooltipElem      js.Value // circuit tooltip <div>
-	gradePipElem     js.Value // security grade pip <span>
-	gradePopoverElem js.Value // grade popover <div>
+	safetyPillElem js.Value // security pill <button>
+	safetyLockElem js.Value // lock icon <span> inside pill
+	safetyLogElem  js.Value // log popover <div>
 )
 
 // ── Atomic state ──────────────────────────────────────────────────────────────
@@ -72,8 +76,8 @@ var reinjecting atomic.Int32
 // bounceTotal is monotonically increasing and never reset.
 // onSponsorRemoved is serialised by the reinjecting CAS lock.
 var (
-	bounceTimes [3]int64
-	bounceTotal int64
+	bounceTimes [3]atomic.Int64
+	bounceTotal atomic.Int64
 )
 
 // suspiciousPreMO is set by auditMoRegistry; lowers the tamper threshold.
@@ -84,7 +88,8 @@ var (
 	uiRefreshCB js.Value // JS callback registered via window.__oshUI.onRefresh
 )
 
-var gradeIcons = [4]string{"✓", "!", "!", "✗"}
+// safetyLogOpen tracks whether the log popover is visible.
+var safetyLogOpen bool
 
 // ── InitSponsor ───────────────────────────────────────────────────────────────
 
@@ -94,9 +99,9 @@ func InitSponsor() {
 	// C1: Pre-initialize bounceTimes so no ring slot ever holds a Unix-epoch
 	// zero when the threshold window check runs (oldest = slot (total-N)%3).
 	now := time.Now().UnixNano()
-	bounceTimes[0] = now
-	bounceTimes[1] = now
-	bounceTimes[2] = now
+	bounceTimes[0].Store(now)
+	bounceTimes[1].Store(now)
+	bounceTimes[2].Store(now)
 
 	doc := js.Global().Get("document")
 	body := doc.Get("body")
@@ -114,7 +119,14 @@ func InitSponsor() {
 	buildSponsorModal()
 	injectSponsor()
 	startBodyMo()
-	go monitorSponsor()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[sponsor] monitorSponsor panic (recovered): %v", r)
+			}
+		}()
+		monitorSponsor()
+	}()
 	auditMoRegistry()
 	exportSponsorCheck()
 	exportOshUI()
@@ -151,7 +163,7 @@ func initSponsorFuncs() {
 		sponsorMu.RUnlock()
 		if !host.IsUndefined() && !host.Get("isConnected").Bool() {
 			sponsorLive.Store(false)
-			go onSponsorRemoved()
+			goOnSponsorRemoved()
 		}
 		return nil
 	})
@@ -317,8 +329,9 @@ func injectSponsor() {
 	statusLabelElem = js.Undefined()
 	refreshBtnElem = js.Undefined()
 	tooltipElem = js.Undefined()
-	gradePipElem = js.Undefined()
-	gradePopoverElem = js.Undefined()
+	safetyPillElem = js.Undefined()
+	safetyLockElem = js.Undefined()
+	safetyLogElem = js.Undefined()
 	sponsorMu.Unlock()
 
 	// Remove stale host by reference — no querySelector.
@@ -385,16 +398,46 @@ func injectSponsor() {
 	sponsorLink.Call("addEventListener", "click", _sponsorClickFn)
 	shadow.Call("appendChild", sponsorLink)
 
-	// ── Grade pip + popover ───────────────────────────────────────────────────
-	pip := doc.Call("createElement", "span")
-	pip.Set("className", "osh-grade osh-grade--0")
-	pip.Set("title", "Security: SECURE")
-	pip.Set("textContent", gradeIcons[0])
-	shadow.Call("appendChild", pip)
+	// ── Safety pill + log popover ─────────────────────────────────────────────
+	pill := doc.Call("createElement", "button")
+	pill.Set("className", "osh-safety")
+	pill.Set("title", "Browser safety — click for log")
 
-	popover := doc.Call("createElement", "div")
-	popover.Set("className", "osh-popover osh-hidden")
-	shadow.Call("appendChild", popover)
+	lockIcon := doc.Call("createElement", "span")
+	lockIcon.Set("className", "osh-safety-lock")
+	lockIcon.Set("textContent", "🔒")
+	lockIcon.Get("style").Set("color", "hsl(120,60%,50%)") // green = no findings
+	pill.Call("appendChild", lockIcon)
+
+	pillLabel := doc.Call("createElement", "span")
+	pillLabel.Set("textContent", "Safety")
+	pill.Call("appendChild", pillLabel)
+	shadow.Call("appendChild", pill)
+
+	safetyLog := doc.Call("createElement", "div")
+	safetyLog.Set("className", "osh-safety-log osh-hidden")
+	safetyLogInner := doc.Call("createElement", "div")
+	safetyLogInner.Set("className", "osh-safety-log-inner")
+	safetyLogInner.Set("textContent", "No findings.")
+	safetyLog.Call("appendChild", safetyLogInner)
+	shadow.Call("appendChild", safetyLog)
+
+	// Toggle log on pill click.
+	pill.Call("addEventListener", "click", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		sponsorMu.Lock()
+		safetyLogOpen = !safetyLogOpen
+		open := safetyLogOpen
+		log := safetyLogElem
+		sponsorMu.Unlock()
+		if !log.IsUndefined() {
+			if open {
+				log.Set("className", "osh-safety-log")
+			} else {
+				log.Set("className", "osh-safety-log osh-hidden")
+			}
+		}
+		return nil
+	}))
 
 	// G2: Store all refs under lock BEFORE sponsorLive.Store(true).
 	sponsorMu.Lock()
@@ -405,8 +448,9 @@ func injectSponsor() {
 	statusLabelElem = label
 	refreshBtnElem = refresh
 	tooltipElem = tooltip
-	gradePipElem = pip
-	gradePopoverElem = popover
+	safetyPillElem = pill
+	safetyLockElem = lockIcon
+	safetyLogElem = safetyLog
 	sponsorMu.Unlock()
 
 	startAttrMo(sponsorLink)
@@ -436,6 +480,7 @@ func headerShadowCSS() string {
     transition: border-color 0.2s;
 }
 .osh-status:hover { border-color: #555; }
+.osh-status:hover .osh-tooltip.osh-hidden { display: block !important; }
 .osh-dot {
     width: 8px;
     height: 8px;
@@ -498,40 +543,47 @@ func headerShadowCSS() string {
     transition: opacity 0.15s;
 }
 .osh-sponsor:hover { opacity: 0.8; }
-.osh-grade {
+.osh-safety {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    width: 1.2rem;
-    height: 1.2rem;
-    border-radius: 50%;
-    font-size: 0.65rem;
-    font-weight: bold;
-    cursor: default;
+    gap: 0.3rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 10px;
+    font-size: 0.75rem;
+    color: #999;
     background: #1a1a2e;
     border: 1px solid #333;
-    transition: border-color 0.2s, color 0.2s;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.2s;
+    font-family: inherit;
 }
-.osh-grade--0 { color: #4caf50; border-color: #4caf50; }
-.osh-grade--1 { color: #f0a500; border-color: #f0a500; }
-.osh-grade--2 { color: #ff5f57; border-color: #ff5f57; }
-.osh-grade--3 { color: #e74c3c; border-color: #e74c3c; }
-.osh-popover {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    background: #252535;
+.osh-safety:hover { border-color: #555; }
+.osh-safety-lock {
+    font-size: 0.8rem;
+    transition: color 0.5s;
+}
+.osh-safety-log {
+    position: fixed;
+    top: 3.5rem;
+    right: 1rem;
+    background: #1a1a2e;
     border: 1px solid #444;
-    border-radius: 6px;
-    padding: 0.5rem 0.75rem;
-    font-size: 0.75rem;
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    font-size: 0.72rem;
     color: #ccc;
+    z-index: 10000;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    min-width: 280px;
+    max-width: 420px;
+    max-height: 320px;
+    overflow-y: auto;
+}
+.osh-safety-log-inner {
     white-space: pre-wrap;
-    z-index: 1001;
-    pointer-events: none;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-    min-width: 200px;
-    max-width: 300px;
+    word-break: break-word;
+    line-height: 1.5;
 }`
 }
 
@@ -693,14 +745,24 @@ func exportOshUI() {
 		if args[0].Type() == js.TypeString {
 			info = args[0].String()
 		} else {
-			info = js.Global().Get("JSON").Call("stringify", args[0]).String()
+			// Format object as readable key: value lines instead of raw JSON.
+			obj := args[0]
+			keys := js.Global().Get("Object").Call("keys", obj)
+			lines := make([]string, keys.Length())
+			for i := 0; i < keys.Length(); i++ {
+				k := keys.Index(i).String()
+				v := obj.Get(k)
+				lines[i] = fmt.Sprintf("%s: %s", k, v.String())
+			}
+			info = strings.Join(lines, "\n")
 		}
 		sponsorMu.RLock()
 		tip := tooltipElem
 		sponsorMu.RUnlock()
 		if !tip.IsUndefined() {
 			tip.Set("textContent", info)
-			tip.Set("className", "osh-tooltip") // remove osh-hidden
+			// Keep osh-hidden — tooltip is revealed via CSS :hover on the status wrapper.
+			tip.Set("className", "osh-tooltip osh-hidden")
 		}
 		return nil
 	})
@@ -748,6 +810,39 @@ func exportOshUI() {
 	})
 	ui.Set("onRefresh", _uiOnRefreshFn)
 
+	// setButton(text, title, callback) — update the action button's label,
+	// tooltip, and click handler.  Pass null callback to disable.
+	_uiSetButtonFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) < 2 {
+			return nil
+		}
+		text := args[0].String()
+		title := args[1].String()
+
+		sponsorMu.RLock()
+		btn := refreshBtnElem
+		sponsorMu.RUnlock()
+		if btn.IsUndefined() {
+			return nil
+		}
+		btn.Set("textContent", text)
+		btn.Set("title", title)
+
+		if len(args) >= 3 && args[2].Type() == js.TypeFunction {
+			sponsorMu.Lock()
+			uiRefreshCB = args[2]
+			sponsorMu.Unlock()
+			btn.Set("disabled", false)
+		} else {
+			sponsorMu.Lock()
+			uiRefreshCB = js.Undefined()
+			sponsorMu.Unlock()
+			btn.Set("disabled", true)
+		}
+		return nil
+	})
+	ui.Set("setButton", _uiSetButtonFn)
+
 	safeSet("__oshUI", ui)
 }
 
@@ -781,33 +876,42 @@ func applyState(state string) {
 		}
 	}
 
-	// Refresh button: enable only when connected and a callback is registered.
-	if !btn.IsUndefined() && (!cb.IsUndefined() && !cb.IsNull()) {
-		btn.Set("disabled", state != "connected")
+	// Button enablement is now managed by setButton() from JS.
+	// Only auto-disable when no callback is registered at all.
+	if !btn.IsUndefined() && (cb.IsUndefined() || cb.IsNull()) {
+		btn.Set("disabled", true)
 	}
 }
 
-// updateGradeDOM updates the grade pip and popover with the new security grade.
+// updateGradeDOM updates the safety pill color and appends to the log.
 func updateGradeDOM(grade int, label, detail string) {
 	sponsorMu.RLock()
-	pip := gradePipElem
-	pop := gradePopoverElem
+	lock := safetyLockElem
+	logEl := safetyLogElem
 	sponsorMu.RUnlock()
 
-	if pip.IsUndefined() {
+	if lock.IsUndefined() {
 		return
 	}
-	pip.Set("className", fmt.Sprintf("osh-grade osh-grade--%d", grade))
-	pip.Set("textContent", gradeIcons[grade])
-	pip.Set("title", fmt.Sprintf("Security: %s", label))
 
-	if !pop.IsUndefined() {
-		if detail != "" {
-			pop.Set("textContent", label+"\n"+detail)
-			pop.Set("className", "osh-popover")
-		} else {
-			pop.Set("textContent", label)
-			pop.Set("className", "osh-popover osh-hidden")
+	// Map grade 0-3 to hue: 120(green) → 80 → 30 → 0(red)
+	hues := [4]int{120, 80, 30, 0}
+	hue := hues[0]
+	if grade >= 0 && grade < 4 {
+		hue = hues[grade]
+	}
+	lock.Get("style").Set("color", fmt.Sprintf("hsl(%d,60%%,50%%)", hue))
+
+	// Append to the log inner element.
+	if !logEl.IsUndefined() && detail != "" {
+		inner := logEl.Get("firstChild")
+		if !inner.IsUndefined() && !inner.IsNull() {
+			existing := inner.Get("textContent").String()
+			if existing == "No findings." {
+				inner.Set("textContent", detail)
+			} else {
+				inner.Set("textContent", existing+"\n"+detail)
+			}
 		}
 	}
 }
@@ -834,6 +938,19 @@ func dispatchTamperEvent(bounces int) {
 
 // ── Sponsor removal handler ───────────────────────────────────────────────────
 
+// goOnSponsorRemoved launches onSponsorRemoved in a goroutine with a recover
+// wrapper so a panic there does not crash the WASM kernel.
+func goOnSponsorRemoved() {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[sponsor] onSponsorRemoved panic (recovered): %v", r)
+			}
+		}()
+		onSponsorRemoved()
+	}()
+}
+
 func onSponsorRemoved() {
 	if !reinjecting.CompareAndSwap(0, 1) {
 		return
@@ -850,18 +967,20 @@ func onSponsorRemoved() {
 	sponsorLive.Store(false)
 
 	now := time.Now().UnixNano()
-	bounceTimes[bounceTotal%3] = now
-	bounceTotal++
+	total := bounceTotal.Load()
+	bounceTimes[total%3].Store(now)
+	bounceTotal.Add(1)
+	total++ // reflect the post-increment value
 
 	threshold := int64(3)
 	if suspiciousPreMO.Load() {
 		threshold = 2
 	}
 
-	if bounceTotal >= threshold {
-		oldest := bounceTimes[(bounceTotal-threshold)%3]
+	if total >= threshold {
+		oldest := bounceTimes[(total-threshold)%3].Load()
 		if time.Duration(now-oldest) < 5*time.Second {
-			dispatchTamperEvent(int(bounceTotal))
+			dispatchTamperEvent(int(total))
 		}
 	}
 
@@ -891,7 +1010,7 @@ func monitorSponsor() {
 		if !host.Get("isConnected").Bool() {
 			sponsorLive.Store(false)
 			if reinjecting.Load() == 0 { // G4
-				go onSponsorRemoved()
+				goOnSponsorRemoved()
 			}
 			continue
 		}
@@ -900,31 +1019,38 @@ func monitorSponsor() {
 		if !elem.Get("isConnected").Bool() {
 			sponsorLive.Store(false)
 			if reinjecting.Load() == 0 { // G4
-				go onSponsorRemoved()
+				goOnSponsorRemoved()
 			}
 			continue
 		}
 
 		// Check host computed style — catches CSS hiding the host element.
+		// getComputedStyle can return null in some edge cases (e.g. detached
+		// documents); guard before calling methods on it.
 		hostCs := js.Global().Call("getComputedStyle", host)
-		if hostCs.Call("getPropertyValue", "display").String() == "none" ||
-			hostCs.Call("getPropertyValue", "visibility").String() == "hidden" {
-			sponsorLive.Store(false)
-			if reinjecting.Load() == 0 { // G4
-				go onSponsorRemoved()
+		if !hostCs.IsNull() && !hostCs.IsUndefined() {
+			if hostCs.Call("getPropertyValue", "display").String() == "none" ||
+				hostCs.Call("getPropertyValue", "visibility").String() == "hidden" {
+				sponsorLive.Store(false)
+				if reinjecting.Load() == 0 { // G4
+					goOnSponsorRemoved()
+				}
+				continue
 			}
-			continue
 		}
 
 		// Check sponsor link computed style inside shadow root.
 		cs := js.Global().Call("getComputedStyle", elem)
+		if cs.IsNull() || cs.IsUndefined() {
+			continue // can't verify — skip this tick
+		}
 		display := cs.Call("getPropertyValue", "display").String()
 		vis := cs.Call("getPropertyValue", "visibility").String()
 		opacity := cs.Call("getPropertyValue", "opacity").String()
 		if display == "none" || vis == "hidden" || opacity == "0" {
 			sponsorLive.Store(false)
 			if reinjecting.Load() == 0 { // G4
-				go onSponsorRemoved()
+				goOnSponsorRemoved()
 			}
 			continue
 		}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 
 	"tractor.dev/wanix/cap"
@@ -50,6 +51,18 @@ func Allocator() cap.Allocator {
 				setter: func(v string) {
 					res.mu.Lock()
 					res.password = v
+					res.mu.Unlock()
+				},
+			}, nil
+		})
+
+		r.Extra["privkey_id"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
+			return &fieldFile{
+				name:   name,
+				getter: func() string { return "" }, // write-only
+				setter: func(v string) {
+					res.mu.Lock()
+					res.privkeyID = v
 					res.mu.Unlock()
 				},
 			}, nil
@@ -165,9 +178,16 @@ func (f *ctlFile) Close() error {
 
 	switch {
 	case cmd == "connect":
-		go f.res.connect(func() (net.Conn, error) {
-			return nil, fmt.Errorf("direct TCP not supported in WASM, use snowflake capability")
-		})
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[ssh] connect panic (recovered): %v", r)
+				}
+			}()
+			f.res.connect(func() (net.Conn, error) {
+				return nil, fmt.Errorf("direct TCP not supported in WASM, use snowflake capability")
+			})
+		}()
 
 	case cmd == "close":
 		return f.res.close()
@@ -179,8 +199,18 @@ func (f *ctlFile) Close() error {
 		if _, err := fmt.Sscanf(cmd, "connect-arti %f", &connId); err != nil {
 			return fmt.Errorf("connect-arti: bad connId: %w", err)
 		}
-		conn := WrapArtiConnAsNetConn(connId)
-		go f.res.ConnectWithConn(conn)
+		conn, err := WrapArtiConnAsNetConn(connId)
+		if err != nil {
+			return fmt.Errorf("connect-arti: %w", err)
+		}
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[ssh] ConnectWithConn panic (recovered): %v", r)
+				}
+			}()
+			f.res.ConnectWithConn(conn)
+		}()
 
 	case len(cmd) > 7 && cmd[:7] == "resize ":
 		var w, h int

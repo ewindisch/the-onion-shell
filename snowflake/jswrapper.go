@@ -32,10 +32,15 @@ func WrapConnAsJS(conn net.Conn) (js.Value, [3]js.Func) {
 		}
 		var innerFunc js.Func
 		innerFunc = js.FuncOf(func(this js.Value, innerArgs []js.Value) interface{} {
+			if len(innerArgs) < 2 {
+				innerFunc.Release()
+				return nil
+			}
 			resolve := innerArgs[0]
 			_ = innerArgs[1] // reject unused: we always resolve (Arti checks eof flag)
 			go func() {
-				innerFunc.Release()
+				defer func() { recover() }()
+				defer innerFunc.Release()
 				buf := make([]byte, size)
 				n, err := conn.Read(buf)
 				if n > 0 {
@@ -78,10 +83,15 @@ func WrapConnAsJS(conn net.Conn) (js.Value, [3]js.Func) {
 		localData := data
 		var innerFunc js.Func
 		innerFunc = js.FuncOf(func(this js.Value, innerArgs []js.Value) interface{} {
+			if len(innerArgs) < 2 {
+				innerFunc.Release()
+				return nil
+			}
 			resolve := innerArgs[0]
 			reject := innerArgs[1]
 			go func() {
-				innerFunc.Release()
+				defer func() { recover() }()
+				defer innerFunc.Release()
 				n, err := conn.Write(localData)
 				if err != nil {
 					reject.Invoke(js.Global().Get("Error").New(err.Error()))
@@ -99,10 +109,15 @@ func WrapConnAsJS(conn net.Conn) (js.Value, [3]js.Func) {
 	closeFunc := js.FuncOf(func(this js.Value, outerArgs []js.Value) interface{} {
 		var innerFunc js.Func
 		innerFunc = js.FuncOf(func(this js.Value, innerArgs []js.Value) interface{} {
+			if len(innerArgs) < 2 {
+				innerFunc.Release()
+				return nil
+			}
 			resolve := innerArgs[0]
 			reject := innerArgs[1]
 			go func() {
-				innerFunc.Release()
+				defer func() { recover() }()
+				defer innerFunc.Release()
 				if err := conn.Close(); err != nil {
 					reject.Invoke(js.Global().Get("Error").New(err.Error()))
 					return

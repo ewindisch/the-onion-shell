@@ -37,6 +37,9 @@ func Register(k *wanix.K) error {
 	// Register SSH capability
 	k.Cap.Register("ssh", ssh.Allocator())
 
+	// Register SSH key manager capability
+	k.Cap.Register("keymgr", ssh.KeymgrAllocator())
+
 	// Register Tor capability (uses Arti via syscall/js)
 	k.Cap.Register("tor", tor.Allocator())
 

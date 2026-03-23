@@ -4,6 +4,7 @@ package ssh
 import (
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sync"
 
@@ -25,7 +26,7 @@ const (
 type Resource struct {
 	user       string
 	password   string
-	privateKey []byte
+	privkeyID  string // key ID in the keymgr registry
 	host       string
 	status     string
 	statusErr  string
@@ -69,7 +70,14 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 	res.statusErr = ""
 	user := res.user
 	password := res.password
+	privkeyID := res.privkeyID
 	res.mu.Unlock()
+
+	// Drain any stale host key decision from a previous session.
+	select {
+	case <-res.hostKeyAccepted:
+	default:
+	}
 
 	conn, err := connProvider()
 	if err != nil {
@@ -85,6 +93,14 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 	res.mu.Unlock()
 
 	authMethods := []gossh.AuthMethod{}
+	// Public key auth first (if a key is configured).
+	if privkeyID != "" {
+		if signer, ok := registry.Get(privkeyID); ok {
+			authMethods = append(authMethods, gossh.PublicKeys(signer))
+		} else {
+			log.Printf("[ssh] key %q not found in registry — falling back to other auth", privkeyID)
+		}
+	}
 	if password != "" {
 		authMethods = append(authMethods, gossh.Password(password))
 	}
@@ -177,6 +193,7 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 
 	stdout, err := session.StdoutPipe()
 	if err != nil {
+		stdin.Close()
 		session.Close()
 		client.Close()
 		res.mu.Lock()
@@ -187,6 +204,7 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 	}
 
 	if err := session.Shell(); err != nil {
+		stdin.Close()
 		session.Close()
 		client.Close()
 		res.mu.Lock()
@@ -210,12 +228,18 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 	res.status = StatusConnected
 	res.mu.Unlock()
 
+	pumpBuf := newBuf // A4: capture locally so reconnect can't swap the buffer
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[ssh] stdout pump panic (recovered): %v", r)
+			}
+		}()
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := stdout.Read(buf)
 			if n > 0 {
-				if _, werr := res.ptyBuf.Write(buf[:n]); werr != nil {
+				if _, werr := pumpBuf.Write(buf[:n]); werr != nil {
 					break // ptyBuf closed externally — stop pumping
 				}
 			}
@@ -224,9 +248,9 @@ func (res *Resource) connect(connProvider func() (net.Conn, error)) error {
 			}
 		}
 		// stdout is exhausted (server closed, session ended, or ptyBuf closed).
-		// Close ptyBuf so any blocked ptyBuf.Read() caller gets io.EOF, and
+		// Close pumpBuf so any blocked Read() caller gets io.EOF, and
 		// transition status so the JS status poll exits cleanly.
-		res.ptyBuf.Close()
+		pumpBuf.Close()
 		res.mu.Lock()
 		if res.status == StatusConnected {
 			res.status = StatusDisconnected
@@ -255,7 +279,9 @@ func (res *Resource) close() error {
 		res.client = nil
 	}
 	// Close ptyBuf so any goroutine blocked in ptyBuf.Read() gets io.EOF.
-	res.ptyBuf.Close()
+	if res.ptyBuf != nil {
+		res.ptyBuf.Close()
+	}
 	res.status = StatusDisconnected
 	res.statusErr = ""
 	return nil

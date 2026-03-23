@@ -48,6 +48,15 @@ async function typeSSHCommand(page, host = 'testhost', user = 'user') {
     await page.keyboard.press('Enter');
 }
 
+// ── Helper: hash hostname the same way boot.js does (P4) ─────────────────────
+
+async function hashHost(page, host) {
+    return page.evaluate(async h => {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(h));
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }, host);
+}
+
 // ── Tests using a synthetic host key ─────────────────────────────────────────
 
 const FAKE_FP   = 'AAAAAAAABBBBBBBBCCCCCCCCDDDDDDDDEEEEEEEEFFFFFFFF00000000';
@@ -79,10 +88,11 @@ _base.describe('SSH host-key TOFU', () => {
         const connSeen = await waitForTermText(page, 'SSH connected', 10_000);
         expect(connSeen, 'SSH connected message not seen after accept').toBeTruthy();
 
-        // Key should be saved in localStorage
+        // Key should be saved in localStorage (under hashed hostname)
+        const hashedKey = await hashHost(page, 'testhost');
         const stored = await page.evaluate(
-            fp => JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')['testhost'] === fp,
-            FAKE_FP,
+            ([hk, fp]) => JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[hk] === fp,
+            [hashedKey, FAKE_FP],
         );
         expect(stored, 'Fingerprint not saved in localStorage').toBe(true);
     });
@@ -105,16 +115,20 @@ _base.describe('SSH host-key TOFU', () => {
         expect(lines.some(l => l.includes('SSH connected'))).toBe(false);
 
         // Nothing saved in localStorage
-        const stored = await page.evaluate(() =>
-            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')['testhost']
+        const hashedKey = await hashHost(page, 'testhost');
+        const stored = await page.evaluate(hk =>
+            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[hk],
+            hashedKey,
         );
         expect(stored).toBeUndefined();
     });
 
     _base.test('known key: auto-accepted, no prompt', async ({ page }) => {
-        // Pre-seed localStorage with the correct fingerprint
-        await page.addInitScript(fp => {
-            localStorage.setItem('osh-hostkeys', JSON.stringify({ testhost: fp }));
+        // Pre-seed localStorage with the correct fingerprint (hashed hostname)
+        await page.addInitScript(async (fp) => {
+            const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('testhost'));
+            const hk = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+            localStorage.setItem('osh-hostkeys', JSON.stringify({ [hk]: fp }));
         }, FAKE_FP);
 
         await bootAndPrompt(page);
@@ -135,8 +149,10 @@ _base.describe('SSH host-key TOFU', () => {
 
     _base.test('changed key: MITM warning shown, reject aborts connection', async ({ page }) => {
         // localStorage has OLD fingerprint; server presents FAKE_FP (different)
-        await page.addInitScript(([host, oldFp]) => {
-            localStorage.setItem('osh-hostkeys', JSON.stringify({ [host]: oldFp }));
+        await page.addInitScript(async ([host, oldFp]) => {
+            const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(host));
+            const hk = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+            localStorage.setItem('osh-hostkeys', JSON.stringify({ [hk]: oldFp }));
         }, ['testhost', FAKE_FP2]);
 
         // WFS returns FAKE_FP (looks like MITM — different from stored FAKE_FP2)
@@ -166,16 +182,19 @@ _base.describe('SSH host-key TOFU', () => {
         expect(rejectedSeen).toBeTruthy();
 
         // Stored key must not have changed
-        const stillOld = await page.evaluate(([host, fp]) =>
-            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[host] === fp,
-            ['testhost', FAKE_FP2]
+        const hashedKey = await hashHost(page, 'testhost');
+        const stillOld = await page.evaluate(([hk, fp]) =>
+            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[hk] === fp,
+            [hashedKey, FAKE_FP2]
         );
         expect(stillOld, 'Old key was overwritten despite rejection').toBe(true);
     });
 
     _base.test('changed key: accept updates stored fingerprint', async ({ page }) => {
-        await page.addInitScript(([host, oldFp]) => {
-            localStorage.setItem('osh-hostkeys', JSON.stringify({ [host]: oldFp }));
+        await page.addInitScript(async ([host, oldFp]) => {
+            const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(host));
+            const hk = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+            localStorage.setItem('osh-hostkeys', JSON.stringify({ [hk]: oldFp }));
         }, ['testhost', FAKE_FP2]);
 
         await bootAndPrompt(page);
@@ -188,9 +207,10 @@ _base.describe('SSH host-key TOFU', () => {
         expect(connSeen, 'SSH connected not seen after accepting new key').toBeTruthy();
 
         // Stored fingerprint must be the NEW one
-        const updatedFp = await page.evaluate(host =>
-            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[host],
-            'testhost'
+        const hashedKey = await hashHost(page, 'testhost');
+        const updatedFp = await page.evaluate(hk =>
+            JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[hk],
+            hashedKey,
         );
         expect(updatedFp).toBe(FAKE_FP);
     });
@@ -218,10 +238,11 @@ fixtureTest.describe('SSH auth workflows (ssh2 fixture)', () => {
         const connSeen = await waitForTermText(page, 'SSH connected', 10_000);
         expect(connSeen, 'SSH connected not seen').toBeTruthy();
 
-        // Fingerprint stored correctly
+        // Fingerprint stored correctly (under hashed hostname)
+        const hashedKey = await hashHost(page, 'testhost');
         const stored = await page.evaluate(
-            fp => JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')['testhost'] === fp,
-            sshServer.fingerprint,
+            ([hk, fp]) => JSON.parse(localStorage.getItem('osh-hostkeys') || '{}')[hk] === fp,
+            [hashedKey, sshServer.fingerprint],
         );
         expect(stored).toBe(true);
     });
@@ -237,9 +258,9 @@ fixtureTest.describe('SSH auth workflows (ssh2 fixture)', () => {
             window.__mockHostkeyFile = hostKeyFile;
             window.__sfConns = {
                 sf1: {
-                    read:  (_size) => ({ data: new Uint8Array([1]) }),
-                    write: (data)  => ({ written: data.length }),
-                    close: ()      => ({}),
+                    read:  (_size) => Promise.resolve({ data: new Uint8Array([1]) }),
+                    write: (data)  => Promise.resolve({ written: data.length }),
+                    close: ()      => Promise.resolve({}),
                 },
             };
 

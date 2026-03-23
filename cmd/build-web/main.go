@@ -26,9 +26,8 @@ import (
 	"strings"
 )
 
-// precacheAssets is the canonical list of all web assets to precache.
-// This is the single source of truth — the build tool generates
-// PRECACHE_URLS in service-worker.js from this list.
+// precacheAssets are small assets fetched eagerly by the SW install handler.
+// These are loaded into PRECACHE_URLS so they're available offline immediately.
 // Paths are relative to the web directory.
 var precacheAssets = []string{
 	"index.html",
@@ -47,6 +46,7 @@ var precacheAssets = []string{
 	"js/disclaimer.js",
 	"js/connection-config.js",
 	"js/security-monitor.js",
+	"js/ladybird-tab.js",
 	"locales/en.json",
 	"locales/zh.json",
 	"locales/fa.json",
@@ -57,19 +57,35 @@ var precacheAssets = []string{
 	"js/tor-bridge-module.js",
 	"js/tor-dir-cache.js",
 	"js/dialing.js",
+	"js/ssh-keystore.js",
 	"js/wanix-handle.bundle.js",
 	"js/xterm.min.js",
 	"js/xterm-addon-fit.min.js",
 	"js/xterm-addon-webgl.min.js",
 	"arti-pkg/arti_bridge.js",
+}
+
+// deferredAssets are large WASM/binary assets NOT fetched during SW install.
+// The app fetches them naturally (wasm-loader.js, arti-init.js, ladybird-tab.js);
+// the SW runtime fetch handler caches them on intercept after clients.claim().
+// This avoids double-fetching tens of MB on first visit.
+// They still appear in INTEGRITY_MAP for verification and in allAssets for hashing.
+var deferredAssets = []string{
 	"arti-pkg/arti_bridge_bg.wasm.gz",
 	"osh.wasm.gz",
+	"ladybird/index.js",
+	"ladybird/index.wasm",
+	"ladybird/index.data",
 }
+
+// allAssets is precacheAssets + deferredAssets — used for hashing and integrity map.
+var allAssets = append(append([]string{}, precacheAssets...), deferredAssets...)
 
 // wasmAssets are exposed in hashes.js for Go WASM boot-time verification.
 var wasmAssets = []string{
 	"osh.wasm.gz",
 	"arti-pkg/arti_bridge_bg.wasm.gz",
+	"ladybird/index.js",
 }
 
 // swBlockMarker is the placeholder in service-worker.js.tmpl that the build
@@ -82,19 +98,27 @@ func main() {
 		webDir = os.Args[1]
 	}
 
-	fmt.Printf(">>> build-web: hashing %d assets in %s/\n", len(precacheAssets), webDir)
+	fmt.Printf(">>> build-web: hashing %d assets in %s/\n", len(allAssets), webDir)
 
 	// Phase 1: hash all assets except hashes.js (not written yet).
-	hashes := make(map[string]string, len(precacheAssets))
-	for _, path := range precacheAssets {
+	// Precache assets must exist; deferred assets are skipped if absent.
+	deferredSet := make(map[string]bool, len(deferredAssets))
+	for _, p := range deferredAssets {
+		deferredSet[p] = true
+	}
+	hashes := make(map[string]string, len(allAssets))
+	for _, path := range allAssets {
 		if path == "js/hashes.js" {
 			continue
 		}
 		h, err := sha256B64(filepath.Join(webDir, path))
 		if err != nil {
 			if os.IsNotExist(err) {
-				fmt.Printf("    skip (not found): %s\n", path)
-				continue
+				if deferredSet[path] {
+					fmt.Printf("    skip (not found): %s\n", path)
+					continue
+				}
+				fatalf("precache asset not found: %s (remove from precacheAssets or add the file)", path)
 			}
 			fatalf("hash %s: %v", path, err)
 		}
@@ -182,7 +206,9 @@ func renderServiceWorker(webDir string, hashes map[string]string) error {
 // buildSWBlock returns the generated PRECACHE_URLS + INTEGRITY_MAP JS constants.
 func buildSWBlock(hashes map[string]string) string {
 	var sb strings.Builder
-	sb.WriteString("/** All static assets to precache on PWA install. */\n")
+	sb.WriteString("/** Small assets precached eagerly on SW install. Large WASM/binary\n")
+	sb.WriteString(" *  assets are excluded — the app fetches them naturally and the SW\n")
+	sb.WriteString(" *  runtime fetch handler caches them on intercept (avoids double-fetch). */\n")
 	sb.WriteString("const PRECACHE_URLS = [\n")
 	sb.WriteString("  SW_BASE,\n")
 	for _, p := range precacheAssets {
@@ -191,7 +217,7 @@ func buildSWBlock(hashes map[string]string) string {
 	sb.WriteString("];\n")
 	sb.WriteString("\n")
 	sb.WriteString("/**\n")
-	sb.WriteString(" * SHA-256 integrity hashes for all precached assets, baked in by build-web.\n")
+	sb.WriteString(" * SHA-256 integrity hashes for all assets (precached + deferred), baked in by build-web.\n")
 	sb.WriteString(" * The SW verifies network-fetched responses before caching them (T3 defence).\n")
 	sb.WriteString(" * Keys are root-relative paths (e.g. \"js/boot.js\", \"index.html\").\n")
 	sb.WriteString(" */\n")
@@ -217,17 +243,17 @@ func renderIndexHTML(webDir string, hashes map[string]string) error {
 	// Regex captures: (tag-open-and-attr-prefix)(path)(closing-quote)
 	// The > that closes the tag is NOT part of the match and stays in place.
 	scriptRe := regexp.MustCompile(`(<script\b[^>]*\ssrc=")([^"]+)(")`)
-	content = injectIntegrity(content, scriptRe, hashes)
+	content = injectIntegrity(content, scriptRe, "script", hashes)
 
 	linkRe := regexp.MustCompile(`(<link\b[^>]*\shref=")([^"]+)(")`)
-	content = injectIntegrity(content, linkRe, hashes)
+	content = injectIntegrity(content, linkRe, "link", hashes)
 
 	return os.WriteFile(filepath.Join(webDir, "index.html"), []byte(content), 0644)
 }
 
 // injectIntegrity appends integrity= after the src/href attribute in matched tags.
 // groups: [full-match, tag-prefix-including-quote, path, closing-quote]
-func injectIntegrity(content string, re *regexp.Regexp, hashes map[string]string) string {
+func injectIntegrity(content string, re *regexp.Regexp, tagName string, hashes map[string]string) string {
 	return re.ReplaceAllStringFunc(content, func(match string) string {
 		groups := re.FindStringSubmatch(match)
 		if len(groups) < 4 {
@@ -236,9 +262,10 @@ func injectIntegrity(content string, re *regexp.Regexp, hashes map[string]string
 		path := groups[2]
 		h, ok := hashes[path]
 		if !ok {
+			fmt.Fprintf(os.Stderr, "build-web: warn: no hash for %q in <%s> tag (check path format)\n", path, tagName)
 			return match // not a precached asset — leave as-is
 		}
-		return groups[1] + path + groups[3] + ` integrity="` + h + `"`
+		return groups[1] + path + groups[3] + ` integrity="` + h + `" crossorigin="anonymous"`
 	})
 }
 

@@ -34,27 +34,9 @@
     // Receives signals from SecurityMonitor (osh-security-signal) and Go WASM
     // tamper detection (osh-tamper-detected).
 
-    const _tamperQueue = [];
-
-    function _queueOrWrite(msg) {
-        if (term) { term.writeln(msg); } else { _tamperQueue.push(msg); }
-    }
-
-    document.addEventListener('osh-security-signal', function (ev) {
-        const d = ev.detail || {};
-        const grade = d.grade ?? 2;
-        const colors = ['\x1b[0;32m', '\x1b[1;33m', '\x1b[1;31m', '\x1b[1;31m'];
-        const labels = ['SECURE', 'NOTICE', 'DEGRADED', 'COMPROMISED'];
-        const msg = '\r\n' + (colors[grade] || '\x1b[1;31m') +
-            '[' + (labels[grade] || 'UNKNOWN') + '] ' + (d.type || '?') + ': ' +
-            (d.detail || '') + '\x1b[0m';
-        _queueOrWrite(msg);
-    });
-
-    document.addEventListener('osh-tamper-detected', function () {
-        _queueOrWrite('\r\n\x1b[1;31m[COMPROMISED] T1: Sponsor element tamper detected. ' +
-            'This may be a modified fork — verify the source at the official repository.\x1b[0m');
-    });
+    // Security signals are handled by the header pill/log UI (sponsor.go +
+    // security-monitor.js).  No terminal output — it would corrupt running
+    // apps (SSH sessions, editors, etc.).
 
     // ── Terminal ──────────────────────────────────────────────────────────────
 
@@ -103,10 +85,6 @@
         fitAddon = new FitAddon.FitAddon();
         term.loadAddon(fitAddon);
         term.open(el);
-
-        // Flush any tamper warnings that arrived before the terminal was ready.
-        for (const m of _tamperQueue) term.writeln(m);
-        _tamperQueue.length = 0;
 
         // Use WebGL renderer for hardware-accelerated glyph rendering.
         // Falls back to the default canvas renderer on GPU context loss.
@@ -305,7 +283,7 @@
                 worker.terminate();
                 reject(new Error(e.message || 'Worker error'));
             };
-            worker.postMessage({ url: absURL });
+            worker.postMessage({ url: absURL, expectedHash: window.__oshHashes?.['osh.wasm.gz'] });
         });
 
         // ── Main thread: intercept Go output, then instantiate ────────────────
@@ -330,7 +308,10 @@
             globalThis.fs.writeSync = origWriteSync;
             const tail = decoder.decode();
             if (tail) outputBuf.push(tail);
-            if (code !== 0) console.warn('[Kernel] exit code:', code);
+            if (code !== 0) {
+                console.warn('[Kernel] exit code:', code);
+                console.error('[Kernel panic output]\n' + outputBuf.join(''));
+            }
         };
 
         // C2: Freeze only the namespace containers in importObject.
@@ -458,6 +439,219 @@
         window.__oshUI?.setCircuit?.(circuitInfo);
     }
 
+    // ── SSH key management helpers ──────────────────────────────────────────
+
+    // Tracks ephemeral key IDs (session-only, not in IndexedDB).
+    const _ephemeralKeyIDs = new Set();
+
+    /** Prompt for a passphrase, echoing '*' per character. */
+    function readPassphrase(promptText) {
+        return new Promise((resolve) => {
+            termWrite(promptText);
+            let buf = '';
+            setTermHandler((data) => {
+                const code = data.charCodeAt(0);
+                if (code === 13) { // Enter
+                    termWrite('\r\n');
+                    setTermHandler(null);
+                    resolve(buf);
+                } else if (code === 127) { // Backspace
+                    if (buf.length > 0) { buf = buf.slice(0, -1); termWrite('\b \b'); }
+                } else if (code === 3) { // Ctrl-C
+                    termWrite('\r\n');
+                    setTermHandler(null);
+                    resolve(null);
+                } else if (code >= 32) {
+                    buf += data;
+                    termWrite('*');
+                }
+            });
+        });
+    }
+
+    /** Read multi-line input until Ctrl-D. */
+    function readUntilCtrlD(promptText) {
+        return new Promise((resolve) => {
+            termWriteln(promptText);
+            let buf = '';
+            let line = '';
+            setTermHandler((data) => {
+                const code = data.charCodeAt(0);
+                if (code === 4) { // Ctrl-D
+                    if (line.length) buf += line + '\n';
+                    termWrite('\r\n');
+                    setTermHandler(null);
+                    resolve(buf);
+                } else if (code === 13) { // Enter
+                    buf += line + '\n';
+                    line = '';
+                    termWrite('\r\n');
+                } else if (code === 127) { // Backspace
+                    if (line.length > 0) { line = line.slice(0, -1); termWrite('\b \b'); }
+                } else if (code >= 32) {
+                    line += data;
+                    termWrite(data);
+                }
+            });
+        });
+    }
+
+    async function handleKeysList() {
+        const wfs = window.__wfs;
+        if (!wfs) { termWriteln('\x1b[1;31mVFS not ready\x1b[0m'); return; }
+
+        // List ephemeral keys from VFS keymgr
+        const capNum = (await wfs.readText('cap/new/keymgr')).trim();
+        const listText = (await wfs.readText(`cap/${capNum}/list`)).trim();
+
+        // List persistent keys from IndexedDB
+        let persistent = [];
+        if (window.SshKeystore) {
+            persistent = await window.SshKeystore.list();
+        }
+
+        if (!listText && persistent.length === 0) {
+            termWriteln('\x1b[2mNo keys loaded.\x1b[0m');
+            return;
+        }
+
+        // Build a set of persistent IDs for marking
+        const persistentIDs = new Set(persistent.map(k => k.id));
+
+        if (listText) {
+            termWriteln('\x1b[1mLoaded keys:\x1b[0m');
+            for (const line of listText.split('\n')) {
+                if (!line.trim()) continue;
+                const sp = line.indexOf(' ');
+                const id = sp > 0 ? line.slice(0, sp) : line;
+                const rest = sp > 0 ? line.slice(sp + 1) : '';
+                const tag = persistentIDs.has(id) ? '\x1b[0;36m[saved]\x1b[0m'
+                          : '\x1b[0;33m[ephemeral]\x1b[0m';
+                termWriteln(`  \x1b[1;32m${id}\x1b[0m ${tag} ${rest}`);
+            }
+        }
+
+        // Show persistent keys not currently loaded
+        const loadedIDs = new Set(listText ? listText.split('\n').map(l => l.split(' ')[0]) : []);
+        const unloaded = persistent.filter(k => !loadedIDs.has(k.id));
+        if (unloaded.length > 0) {
+            termWriteln('\x1b[1mSaved keys (not loaded):\x1b[0m');
+            for (const k of unloaded) {
+                const label = k.label ? ` "${k.label}"` : '';
+                termWriteln(`  \x1b[2m${k.id}\x1b[0m \x1b[0;36m[saved]\x1b[0m${label}`);
+            }
+        }
+    }
+
+    async function handleSSHKeygen(args) {
+        const wfs = window.__wfs;
+        if (!wfs) { termWriteln('\x1b[1;31mVFS not ready\x1b[0m'); return; }
+
+        let comment = '';
+        let save = false;
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '-C' && i + 1 < args.length) comment = args[++i];
+            else if (args[i] === '-s') save = true;
+        }
+
+        // Generate key via VFS
+        const capNum = (await wfs.readText('cap/new/keymgr')).trim();
+        const genCmd = comment ? `generate ${comment}\n` : 'generate\n';
+        await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode(genCmd));
+
+        const keyID = (await wfs.readText(`cap/${capNum}/id`)).trim();
+        const pubkey = (await wfs.readText(`cap/${capNum}/pubkey`)).trim();
+
+        if (pubkey.startsWith('error:')) {
+            termWriteln(`\x1b[1;31m${pubkey}\x1b[0m`);
+            return;
+        }
+
+        termWriteln(`\x1b[1;32mKey generated:\x1b[0m ${keyID}`);
+        termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
+
+        if (save) {
+            if (!window.SshKeystore) {
+                termWriteln('\x1b[1;31mKeystore not available\x1b[0m');
+                return;
+            }
+            const pass = await readPassphrase('Passphrase (encrypt key): ');
+            if (pass === null) { termWriteln('Cancelled.'); return; }
+            if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
+            const pass2 = await readPassphrase('Confirm passphrase: ');
+            if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
+
+            // Read the one-shot PEM from the cap
+            const pemText = await wfs.readText(`cap/${capNum}/pubkey_pem`);
+            if (pemText.startsWith('error:')) {
+                termWriteln(`\x1b[1;31m${pemText.trim()}\x1b[0m`);
+                return;
+            }
+            const pemBytes = new TextEncoder().encode(pemText);
+            await window.SshKeystore.save(keyID, comment, pass, pemBytes);
+            termWriteln(`\x1b[1;32mKey saved to keystore.\x1b[0m`);
+        } else {
+            _ephemeralKeyIDs.add(keyID);
+            termWriteln('\x1b[2mEphemeral — will be lost on page reload. Use -s to save.\x1b[0m');
+        }
+
+        termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
+    }
+
+    async function handleSSHImport(args) {
+        const wfs = window.__wfs;
+        if (!wfs) { termWriteln('\x1b[1;31mVFS not ready\x1b[0m'); return; }
+
+        let comment = '';
+        let save = false;
+        for (let i = 0; i < args.length; i++) {
+            if (args[i] === '-C' && i + 1 < args.length) comment = args[++i];
+            else if (args[i] === '-s') save = true;
+        }
+
+        const pemText = await readUntilCtrlD('Paste PEM private key, then press Ctrl-D:');
+        if (!pemText.trim()) { termWriteln('No input.'); return; }
+
+        const capNum = (await wfs.readText('cap/new/keymgr')).trim();
+        await wfs.writeFile(`cap/${capNum}/import`, new TextEncoder().encode(pemText));
+
+        const keyID = (await wfs.readText(`cap/${capNum}/id`)).trim();
+        const pubkey = (await wfs.readText(`cap/${capNum}/pubkey`)).trim();
+
+        if (pubkey.startsWith('error:')) {
+            termWriteln(`\x1b[1;31m${pubkey}\x1b[0m`);
+            return;
+        }
+
+        if (comment) {
+            // Update the registry metadata with the comment (not critical path)
+        }
+
+        termWriteln(`\x1b[1;32mKey imported:\x1b[0m ${keyID}`);
+        termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
+
+        if (save) {
+            if (!window.SshKeystore) {
+                termWriteln('\x1b[1;31mKeystore not available\x1b[0m');
+                return;
+            }
+            const pass = await readPassphrase('Passphrase (encrypt key): ');
+            if (pass === null) { termWriteln('Cancelled.'); return; }
+            if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
+            const pass2 = await readPassphrase('Confirm passphrase: ');
+            if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
+
+            const pemBytes = new TextEncoder().encode(pemText);
+            await window.SshKeystore.save(keyID, comment, pass, pemBytes);
+            termWriteln(`\x1b[1;32mKey saved to keystore.\x1b[0m`);
+        } else {
+            _ephemeralKeyIDs.add(keyID);
+            termWriteln('\x1b[2mEphemeral — will be lost on page reload. Use -s to save.\x1b[0m');
+        }
+
+        termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
+    }
+
     // ── Interactive shell ─────────────────────────────────────────────────────
 
     function startShell() {
@@ -493,13 +687,15 @@
     async function handleCommand(cmd) {
         const tokens = cmd.trim().split(/\s+/);
         if (tokens[0] === 'ssh') {
-            let user = null, host = null, port = 22;
+            let user = null, host = null, port = 22, keyID = null;
             const args = tokens.slice(1);
             for (let i = 0; i < args.length; i++) {
                 if (args[i] === '-l' && i + 1 < args.length) {
                     user = args[++i];
                 } else if (args[i] === '-p' && i + 1 < args.length) {
                     port = parseInt(args[++i], 10);
+                } else if (args[i] === '-i' && i + 1 < args.length) {
+                    keyID = args[++i];
                 } else if (args[i].startsWith('-')) {
                     // ignore unknown flags (and their value if next token isn't a flag)
                 } else if (!host) {
@@ -515,16 +711,60 @@
                 // remaining tokens after host = remote command, ignored
             }
             if (!host) {
-                termWriteln(`\x1b[1;31musage: ssh [-l user] [-p port] [user@]host\x1b[0m`);
+                termWriteln(`\x1b[1;31musage: ssh [-i key-id] [-l user] [-p port] [user@]host\x1b[0m`);
                 return;
             }
-            await handleSSH(user, host, port);
+            // If a persistent key ID was specified, decrypt and load it first.
+            if (keyID && !_ephemeralKeyIDs.has(keyID) && window.SshKeystore) {
+                const stored = await window.SshKeystore.list();
+                if (stored.some(k => k.id === keyID)) {
+                    const pass = await readPassphrase(`Passphrase for key ${keyID}: `);
+                    if (pass === null) { termWriteln('Cancelled.'); return; }
+                    try {
+                        const pemBytes = await window.SshKeystore.load(keyID, pass);
+                        const wfs = window.__wfs;
+                        const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
+                        await wfs.writeFile(`cap/${kmCap}/import`, pemBytes);
+                        // keyID should match after import
+                    } catch (e) {
+                        termWriteln(`\x1b[1;31m${e.message}\x1b[0m`);
+                        return;
+                    }
+                }
+            }
+            await handleSSH(user, host, port, keyID);
+            return;
+        }
+
+        if (tokens[0] === 'ssh-keygen') {
+            await handleSSHKeygen(tokens.slice(1));
+            return;
+        }
+
+        if (tokens[0] === 'ssh-import') {
+            await handleSSHImport(tokens.slice(1));
+            return;
+        }
+
+        if (tokens[0] === 'keys') {
+            await handleKeysList();
+            return;
+        }
+
+        if (tokens[0] === 'ladybird' || tokens[0] === 'browser') {
+            const url = tokens[1] || 'about:blank';
+            window.LadybirdTab?.showBrowser();
+            if (tokens[1]) window.LadybirdTab?.navigate(url);
             return;
         }
 
         if (cmd === 'help') {
             termWriteln(t('boot.help_header'));
             termWriteln(t('boot.help_ssh'));
+            termWriteln('\x1b[0;32mssh-keygen [-s] [-C comment]\x1b[0m — generate ed25519 key (-s to save)');
+            termWriteln('\x1b[0;32mssh-import [-s] [-C comment]\x1b[0m — import PEM private key');
+            termWriteln('\x1b[0;32mkeys\x1b[0m — list loaded and saved SSH keys');
+            termWriteln('\x1b[0;32mladybird [url]\x1b[0m — open browser tab');
             termWriteln(t('boot.help_help'));
             return;
         }
@@ -586,7 +826,7 @@
         return accepted;
     }
 
-    async function handleSSH(user, host, port = 22) {
+    async function handleSSH(user, host, port = 22, keyID = null) {
         if (!window.torBridge?.artiBridge) {
             termWriteln(`\x1b[1;31m${t('boot.not_connected')}\x1b[0m`);
             return;
@@ -615,10 +855,12 @@
             }
         });
 
+        let capNum = null;
+        let connId = null;
         try {
             // 1. Open a Tor stream
             const torAddr = `${host}:${port}`;
-            const connId = await Promise.race([
+            connId = await Promise.race([
                 window.torBridge.connectBootstrapped(torAddr),
                 abortErr,
             ]);
@@ -628,9 +870,12 @@
             await window.torBridge.exposeConnection(connId);
 
             // 3. Allocate an SSH capability
-            const capNum = (await wfs.readText('cap/new/ssh')).trim();
+            capNum = (await wfs.readText('cap/new/ssh')).trim();
             await wfs.writeFile(`cap/${capNum}/user`, new TextEncoder().encode(user));
             await wfs.writeFile(`cap/${capNum}/host`, new TextEncoder().encode(host));
+            if (keyID) {
+                await wfs.writeFile(`cap/${capNum}/privkey_id`, new TextEncoder().encode(keyID));
+            }
             await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode(`connect-arti ${connId}\n`));
 
             // 4. Wait for SSH to connect
@@ -680,6 +925,10 @@
                 termWriteln(`\x1b[1;31m${t('boot.ssh_failed', { msg: e.message })}\x1b[0m`);
             }
         } finally {
+            // Clean up SSH cap so the Go-side connection is closed.
+            if (capNum) {
+                try { await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode('close\n')); } catch (_) {}
+            }
             setTermHandler(shellInputFn);
         }
     }
@@ -852,7 +1101,7 @@
             }
 
             // ── Start kernel loading NOW, in parallel with the config modal ───
-            // The 42 MB Go WASM is the heaviest asset on the page. Starting the
+            // The Go WASM is the heaviest asset on the page. Starting the
             // fetch + decompression + compilation here means the browser works
             // through it while the user is reading and choosing their connection
             // method, eliminating the otherwise-unavoidable frozen-page period
@@ -894,7 +1143,7 @@
             // Wait for wanix-ready; fail immediately if the WASM process exits
             // before signalling ready (e.g. Go panic / log.Fatal at startup).
             const kernelReady = await Promise.race([
-                waitFor(() => window.__wanixReady, 'wanix-ready', 15_000),
+                waitFor(() => _wasmBooted, 'wanix-ready', 15_000),
                 wasmExit.then(() => false),
             ]);
             if (!kernelReady) {
@@ -920,17 +1169,38 @@
             // Set up VFS handle
             await setupVFS();
 
-            // Wire the header refresh button to newCircuit (now that WASM is up).
-            window.__oshUI?.onRefresh?.(async () => {
-                if (window.torBridge) await window.torBridge.newCircuit();
+            // ── Cancellable connection phase ─────────────────────────────────
+            // Header button shows "✕" (cancel) during Snowflake + bootstrap.
+            // Dialing modal also shows a Cancel button.
+            let _cancelBoot = null;
+            const bootCancelSignal = new Promise((_, reject) => {
+                _cancelBoot = () => reject(new Error('Cancelled'));
             });
 
-            // Dial Snowflake then bootstrap Tor
+            window.__oshUI?.setButton?.('✕', 'Cancel connection', () => { _cancelBoot?.(); });
+
+            // Dial Snowflake then bootstrap Tor (cancellable)
             dialing.step('snowflake');
-            const { sfCapID } = await dialSnowflake(window.__wfs, userConfig);
+            dialing.showCancel();
+            const { sfCapID } = await Promise.race([
+                dialSnowflake(window.__wfs, userConfig),
+                dialing.cancelSignal,
+                bootCancelSignal,
+            ]);
 
             dialing.step('bootstrap');
-            await bootstrapTor(sfCapID, (frac, msg) => dialing.progress(frac, msg));
+            await Promise.race([
+                bootstrapTor(sfCapID, (frac, msg) => dialing.progress(frac, msg)),
+                dialing.cancelSignal,
+                bootCancelSignal,
+            ]);
+            dialing.hideCancel();
+
+            // Connected — header button becomes "↻" (new circuit).
+            window.__oshUI?.setButton?.('↻', 'New circuit', async () => {
+                if (window.torBridge) await window.torBridge.newCircuit();
+            });
+            window.__oshUI?.setState?.('connected');
 
             // "You've got Tor!" moment — complete() animates then resolves
             await dialing.complete();
@@ -941,10 +1211,19 @@
 
         } catch (err) {
             const msg = err.message || String(err);
-            dialing?.error(msg);
-            termWriteln(`\r\n\x1b[1;31m${t('boot.error', { msg })}\x1b[0m`);
-            window.__oshUI?.setState?.('error');
-            console.error('[Boot] fatal:', err);
+            if (msg === 'Cancelled') {
+                termWriteln(`\r\n\x1b[1;33mConnection cancelled.\x1b[0m`);
+                window.__oshUI?.setState?.('idle');
+                window.__oshUI?.setButton?.('↻', 'New circuit', null); // disabled until reconnect
+                await dialing?.dismiss();
+                startShell();
+                fitAddon?.fit();
+            } else {
+                dialing?.error(msg);
+                termWriteln(`\r\n\x1b[1;31m${t('boot.error', { msg })}\x1b[0m`);
+                window.__oshUI?.setState?.('error');
+                console.error('[Boot] fatal:', err);
+            }
         }
     }
 

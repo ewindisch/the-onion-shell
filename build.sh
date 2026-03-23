@@ -51,6 +51,38 @@ fi
 
 # 4. JavaScript bridge files live in web/js/ — no copy needed
 
+# 4b. Build Ladybird WASM (optional — only if the Ladybird worktree exists and
+#     Skia has been prebuilt).  Skip silently if either is absent; the browser
+#     tab will remain unavailable until the WASM is built.
+echo ""
+echo ">>> Building Ladybird WASM browser ..."
+LADYBIRD_WASM_DIR="$SCRIPT_DIR/../ladybird/.worktrees/wasm"
+LADYBIRD_BUILD_SCRIPT="$LADYBIRD_WASM_DIR/Meta/scripts/build-ladybird-wasm.sh"
+LADYBIRD_SKIA_DIR="$LADYBIRD_WASM_DIR/third_party/skia/out/wasm-cpu"
+LADYBIRD_WEB_OUT="$WEB_DIR/ladybird"
+
+if [[ ! -d "$LADYBIRD_WASM_DIR" ]]; then
+    echo "    skip: Ladybird worktree not found at $LADYBIRD_WASM_DIR"
+elif [[ ! -f "$LADYBIRD_SKIA_DIR/libskia.a" ]]; then
+    echo "    skip: Skia not prebuilt. Build it first with:"
+    echo "      $LADYBIRD_WASM_DIR/Meta/scripts/build-skia-wasm.sh"
+else
+    # Source emsdk if emcc isn't already in PATH
+    if ! command -v emcc &>/dev/null && [[ -f "/home/birdetta/emsdk/emsdk_env.sh" ]]; then
+        # shellcheck source=/dev/null
+        source /home/birdetta/emsdk/emsdk_env.sh --build=Release 2>/dev/null
+    fi
+
+    if ! command -v emcc &>/dev/null; then
+        echo "    skip: emcc not found. Source emsdk_env.sh or set EMSDK."
+    else
+        bash "$LADYBIRD_BUILD_SCRIPT" \
+            --skia "$LADYBIRD_SKIA_DIR" \
+            --dest "$LADYBIRD_WEB_OUT" \
+            --jobs "$(nproc)"
+    fi
+fi
+
 # 5. Check for Wanix runtime support files
 echo ""
 echo ">>> Checking for Wanix runtime files..."
@@ -60,12 +92,15 @@ fi
 
 # 6. Post-compile WASM optimisation with wasm-opt (Binaryen)
 #    -Oz = maximum size reduction (DCE, function merging, inlining, etc.)
-#    Applied to both the Go-compiled kernel and the pre-built Rust arti bridge.
-#    wasm-opt v116 cuts osh.wasm from ~42 MB → ~35 MB and arti from ~21 MB → ~10 MB.
+#    Applied to the Rust arti bridge ONLY.
+#    NOTE: wasm-opt must NOT be applied to osh.wasm (Go WASM). Go's goroutine
+#    scheduler and memory model rely on conventions that wasm-opt's DCE and
+#    function-merging passes do not preserve, causing a runtime panic (exit 2).
+#    wasm-opt v116 cuts arti from ~21 MB → ~10 MB.
 echo ""
-echo ">>> Optimising WASM with wasm-opt -Oz..."
+echo ">>> Optimising WASM with wasm-opt -Oz (Rust only)..."
 if command -v wasm-opt >/dev/null 2>&1; then
-    for WASM_FILE in "$WEB_DIR/osh.wasm" "$WEB_DIR/arti-pkg/arti_bridge_bg.wasm"; do
+    for WASM_FILE in "$WEB_DIR/arti-pkg/arti_bridge_bg.wasm"; do
         if [ -f "$WASM_FILE" ]; then
             BEFORE=$(du -h "$WASM_FILE" | cut -f1)
             wasm-opt -Oz --enable-bulk-memory "$WASM_FILE" -o "$WASM_FILE"

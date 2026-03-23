@@ -30,6 +30,22 @@ export async function addBaseMocks(page) {
         // Skip disclaimer
         document.cookie = 'osh-accepted=1; SameSite=Strict; max-age=31536000';
 
+        // Stub globalThis.fs — wasm_exec.js normally provides this as part of
+        // the Go JS bridge, but that script has an SRI integrity hash in index.html
+        // so our route stub (different content) is silently blocked by the browser.
+        // boot.js calls globalThis.fs.writeSync.bind(globalThis.fs) before go.run(),
+        // so we set it here before any page scripts execute.
+        if (!globalThis.fs) {
+            globalThis.fs = {
+                constants: { O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_TRUNC: 512, O_APPEND: 1024, O_EXCL: 128 },
+                writeSync: (fd, buf) => buf.length,
+                read: (fd, buffer, offset, length, position, callback) => callback(null, 0, buffer),
+                open: (path, flags, mode, callback) => callback(null, -1),
+                close: (fd, callback) => callback(null),
+                write: (fd, buf, offset, length, position, callback) => callback(null, length, buf),
+            };
+        }
+
         // Capability check passes
         window.__oshCaps = { ok: true };
 
@@ -111,8 +127,10 @@ export async function addBaseMocks(page) {
     });
 
     // Intercept wasm_exec.js — the real file overwrites window.Go with the
-    // full Go WASM runtime. Returning an empty stub keeps the addInitScript
-    // mock intact so go.run() dispatches wanix-ready without crashing.
+    // full Go WASM runtime.  Returning an empty stub keeps the addInitScript
+    // window.Go mock intact so go.run() dispatches wanix-ready without crashing.
+    // globalThis.fs is now set in the addInitScript block above (SRI on the real
+    // wasm_exec.js would block this route stub's content anyway).
     await page.route('**/wasm_exec.js', async (route) => {
         await route.fulfill({
             contentType: 'application/javascript',

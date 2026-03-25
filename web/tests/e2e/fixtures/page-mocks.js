@@ -159,6 +159,52 @@ export async function addBaseMocks(page) {
  *   - connectBootstrapped returns a fake connId (42)
  */
 export async function routeTorBridgeStub(page) {
+    // The registry IIFE must run before any page scripts (including the SRI-checked
+    // tor-bridge.js) to ensure __artiRegisterConn is available.  addInitScript runs
+    // before page scripts, bypassing SRI integrity checks on the script tag.
+    await page.addInitScript(() => {
+        const _store = new Map();
+        Object.defineProperty(window, '__artiRegisterConn', {
+            value: Object.freeze(function(connId, connObj) {
+                const id = typeof connId === 'number' ? connId : Number(connId);
+                if (!isNaN(id)) _store.set(id, Object.freeze(connObj));
+            }),
+            writable: false, configurable: false, enumerable: false,
+        });
+        const proxy = new Proxy({}, {
+            get(_t, prop) {
+                if (typeof prop !== 'string') return undefined;
+                if (prop === 'get') return (id) => _store.get(Number(id));
+                if (prop === 'delete') return (id) => _store.delete(Number(id));
+                if (prop === 'has') return (id) => _store.has(Number(id));
+                if (prop === '') return undefined;
+                const n = Number(prop); if (!isNaN(n)) return _store.get(n);
+                return undefined;
+            },
+            set(_t, prop, value) {
+                if (typeof prop !== 'string') return false;
+                const n = Number(prop);
+                if (!isNaN(n) && n >= 0) { _store.set(n, Object.freeze(value)); return true; }
+                return false;
+            },
+            deleteProperty(_t, prop) {
+                if (typeof prop !== 'string') return true;
+                const n = Number(prop); if (!isNaN(n)) return _store.delete(n);
+                return true;
+            },
+            has(_t, prop) {
+                if (typeof prop !== 'string') return false;
+                const n = Number(prop); if (!isNaN(n)) return _store.has(n);
+                return false;
+            },
+            ownKeys() { return []; },
+            getOwnPropertyDescriptor() { return undefined; },
+        });
+        Object.defineProperty(window, '__artiConns', {
+            value: proxy, writable: false, configurable: false, enumerable: false,
+        });
+    });
+
     await page.route('**/js/tor-bridge.js', async (route) => {
         await route.fulfill({
             contentType: 'application/javascript',
@@ -168,6 +214,11 @@ export async function routeTorBridgeStub(page) {
 }
 
 const TOR_BRIDGE_STUB = `
+// NOTE: The hardened __artiConns / __artiRegisterConn registry is installed
+// by page.addInitScript in routeTorBridgeStub() — it runs before page scripts,
+// bypassing SRI integrity checks on the tor-bridge.js script tag.
+// Do NOT duplicate the registry IIFE here (TypeError from configurable:false).
+
 (function () {
     'use strict';
 

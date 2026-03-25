@@ -3,13 +3,36 @@ set -e
 
 # Build script for Osh web shell
 # This builds the Wanix kernel with Tor capabilities and sets up the web directory
+#
+# Usage:
+#   ./build.sh                        # Build everything (shell + browser)
+#   ./build.sh --no-browser           # Shell only — skip Ladybird WASM (much faster)
+#   ./build.sh --no-sponsor           # Hide sponsor link (tamper detection stays active)
+#   ./build.sh --no-browser --no-sponsor  # Minimal: shell only, no sponsor link
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WEB_DIR="$SCRIPT_DIR/web"
 TORTERM_DIR="$SCRIPT_DIR/../torterm"
 WANIX_DIR="$SCRIPT_DIR/../wanix"
 
+# ── Parse flags ──────────────────────────────────────────────────────────────
+BUILD_BROWSER=true
+SHOW_SPONSOR=true
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-browser) BUILD_BROWSER=false; shift ;;
+        --no-sponsor) SHOW_SPONSOR=false; shift ;;
+        *) echo "Unknown arg: $1" >&2; exit 1 ;;
+    esac
+done
+
 echo "=== Building Osh Web Shell ==="
+if [[ "$BUILD_BROWSER" == false ]]; then
+    echo "    (--no-browser: Ladybird WASM build disabled)"
+fi
+if [[ "$SHOW_SPONSOR" == false ]]; then
+    echo "    (--no-sponsor: sponsor link hidden, tamper detection active)"
+fi
 
 # Create output directories
 mkdir -p "$WEB_DIR/js" "$WEB_DIR/css" "$WEB_DIR/arti-pkg"
@@ -18,8 +41,12 @@ mkdir -p "$WEB_DIR/js" "$WEB_DIR/css" "$WEB_DIR/arti-pkg"
 echo ""
 echo ">>> Building osh.wasm (Go WASM kernel)..."
 cd "$SCRIPT_DIR"
+GO_LDFLAGS="-s -w"
+if [[ "$SHOW_SPONSOR" == false ]]; then
+    GO_LDFLAGS="$GO_LDFLAGS -X main.hideSponsorLink=1"
+fi
 GOOS=js GOARCH=wasm /usr/lib/go-1.23/bin/go build \
-    -ldflags="-s -w" \
+    -ldflags="$GO_LDFLAGS" \
     -trimpath \
     -o "$WEB_DIR/osh.wasm" \
     ./cmd/wanix-shell
@@ -38,35 +65,48 @@ else
 fi
 echo "    Copied: $WEB_DIR/wasm_exec.js"
 
-# 3. Copy Arti WASM package (pre-built Rust WASM)
+# 3. Build + copy Arti WASM package (Rust → WASM via wasm-pack)
 echo ""
+ARTI_BRIDGE_DIR="$TORTERM_DIR/arti-bridge"
+if [ -d "$ARTI_BRIDGE_DIR" ] && command -v wasm-pack >/dev/null 2>&1; then
+    echo ">>> Building Arti Bridge WASM..."
+    (cd "$ARTI_BRIDGE_DIR" && wasm-pack build --target web --out-dir ../web/arti-pkg)
+    echo "    Built: arti_bridge.js, arti_bridge_bg.wasm"
+elif [ -d "$TORTERM_DIR/web/arti-pkg" ]; then
+    echo ">>> Copying pre-built Arti WASM package..."
+    echo "    (wasm-pack not found or arti-bridge dir missing — using cached build)"
+else
+    echo "    Warning: Arti WASM package not available"
+    echo "    Install wasm-pack: cargo install wasm-pack"
+fi
+
 echo ">>> Copying Arti WASM package..."
 if [ -d "$TORTERM_DIR/web/arti-pkg" ]; then
     cp -r "$TORTERM_DIR/web/arti-pkg/"* "$WEB_DIR/arti-pkg/"
     echo "    Copied: arti_bridge.js, arti_bridge_bg.wasm"
 else
     echo "    Warning: Arti WASM package not found at $TORTERM_DIR/web/arti-pkg"
-    echo "    You may need to build it with: cd ../arti-bridge && wasm-pack build --target web"
 fi
 
 # 4. JavaScript bridge files live in web/js/ — no copy needed
 
-# 4b. Build Ladybird WASM (optional — only if the Ladybird worktree exists and
-#     Skia has been prebuilt).  Skip silently if either is absent; the browser
-#     tab will remain unavailable until the WASM is built.
+# 4b. Build Ladybird WASM (optional — skip with --no-browser or if
+#     the Ladybird worktree / Skia prebuilt is absent).
 echo ""
-echo ">>> Building Ladybird WASM browser ..."
 LADYBIRD_WASM_DIR="$SCRIPT_DIR/../ladybird/.worktrees/wasm"
 LADYBIRD_BUILD_SCRIPT="$LADYBIRD_WASM_DIR/Meta/scripts/build-ladybird-wasm.sh"
 LADYBIRD_SKIA_DIR="$LADYBIRD_WASM_DIR/third_party/skia/out/wasm-cpu"
 LADYBIRD_WEB_OUT="$WEB_DIR/ladybird"
 
-if [[ ! -d "$LADYBIRD_WASM_DIR" ]]; then
-    echo "    skip: Ladybird worktree not found at $LADYBIRD_WASM_DIR"
+if [[ "$BUILD_BROWSER" == false ]]; then
+    echo ">>> Skipping Ladybird WASM browser (--no-browser)"
+elif [[ ! -d "$LADYBIRD_WASM_DIR" ]]; then
+    echo ">>> Skipping Ladybird WASM: worktree not found at $LADYBIRD_WASM_DIR"
 elif [[ ! -f "$LADYBIRD_SKIA_DIR/libskia.a" ]]; then
-    echo "    skip: Skia not prebuilt. Build it first with:"
+    echo ">>> Skipping Ladybird WASM: Skia not prebuilt. Build it first with:"
     echo "      $LADYBIRD_WASM_DIR/Meta/scripts/build-skia-wasm.sh"
 else
+    echo ">>> Building Ladybird WASM browser ..."
     # Source emsdk if emcc isn't already in PATH
     if ! command -v emcc &>/dev/null && [[ -f "/home/birdetta/emsdk/emsdk_env.sh" ]]; then
         # shellcheck source=/dev/null
@@ -172,6 +212,26 @@ echo ""
 echo ">>> Running build-web (hash generation + SRI injection)..."
 cd "$SCRIPT_DIR"
 GOOS="" GOARCH="" /usr/lib/go-1.23/bin/go run ./cmd/build-web "$WEB_DIR"
+
+# 9. Strip browser UI from index.html when --no-browser is set.
+#    Removes the browser tab button, browser panel, and ladybird-tab.js script
+#    so users don't see a broken browser tab when Ladybird WASM isn't built.
+if [[ "$BUILD_BROWSER" == false ]]; then
+    echo ""
+    echo ">>> Stripping browser UI from index.html (--no-browser)..."
+    python3 -c "
+import re, sys
+html = open(sys.argv[1]).read()
+# Remove browser tab button
+html = re.sub(r'^\s*<button[^>]*id=\"tab-browser\"[^>]*>.*</button>\s*\n', '', html, flags=re.M)
+# Remove entire browser-panel div (including nested children)
+html = re.sub(r'\s*<div id=\"browser-panel\"[^>]*>.*?</div>\s*(?=\s*<footer)', '', html, flags=re.S)
+# Remove ladybird-tab.js script tag
+html = re.sub(r'^\s*<script[^>]*ladybird-tab\.js[^>]*></script>\s*\n', '', html, flags=re.M)
+open(sys.argv[1], 'w').write(html)
+" "$WEB_DIR/index.html"
+    echo "    Removed: browser tab, browser panel, ladybird-tab.js"
+fi
 
 echo ""
 echo "=== Build Complete ==="

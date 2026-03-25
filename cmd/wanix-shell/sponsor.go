@@ -19,6 +19,11 @@ import (
 // a recompile is to patch the WASM binary itself.
 const bitcoinAddress = "bc1qzme7tqdksp9rr69xzautq05vy8v85v6pvs9lgh"
 
+// hideSponsorLink is set to "1" at build time via -ldflags when --no-sponsor
+// is passed to build.sh.  The sponsor element is still injected into the shadow
+// DOM (tamper detection remains active) but is visually hidden.
+var hideSponsorLink string
+
 // ── js.Func vars ──────────────────────────────────────────────────────────────
 // Must be kept alive for the page's lifetime to prevent "call to released
 // function" panics.  Never reassign these vars.
@@ -116,7 +121,9 @@ func InitSponsor() {
 	sponsorMu.Unlock()
 
 	initSponsorFuncs()
-	buildSponsorModal()
+	if hideSponsorLink != "1" {
+		buildSponsorModal()
+	}
 	injectSponsor()
 	startBodyMo()
 	go func() {
@@ -387,16 +394,29 @@ func injectSponsor() {
 	tooltip.Set("className", "osh-tooltip osh-hidden")
 	wrapper.Call("appendChild", tooltip)
 
-	shadow.Call("appendChild", wrapper)
-
-	// ── Sponsor link ──────────────────────────────────────────────────────────
+	// ── Sponsor link (before status so it appears on the left) ───────────────
+	// The element is always injected (tamper detection monitors it).
+	// When hideSponsorLink is set, the link is invisible but still in the DOM.
 	sponsorLink := doc.Call("createElement", "a")
 	sponsorLink.Set("className", "osh-sponsor")
-	sponsorLink.Set("textContent", "💛 sponsor")
-	sponsorLink.Set("title", "Support this project — click for Bitcoin address")
+	if hideSponsorLink == "1" {
+		// Visually hidden but still occupies the shadow DOM for tamper detection.
+		sponsorLink.Get("style").Set("cssText",
+			"position:absolute!important;width:1px!important;height:1px!important;"+
+				"overflow:hidden!important;clip:rect(0,0,0,0)!important;"+
+				"white-space:nowrap!important;border:0!important;padding:0!important;margin:0!important;")
+		sponsorLink.Set("textContent", "sponsor")
+		sponsorLink.Set("tabIndex", -1)
+		sponsorLink.Set("aria-hidden", "true")
+	} else {
+		sponsorLink.Set("textContent", "💛 sponsor")
+		sponsorLink.Set("title", "Support this project — click for Bitcoin address")
+		sponsorLink.Call("addEventListener", "click", _sponsorClickFn)
+	}
 	sponsorLink.Set("href", "#")
-	sponsorLink.Call("addEventListener", "click", _sponsorClickFn)
 	shadow.Call("appendChild", sponsorLink)
+
+	shadow.Call("appendChild", wrapper)
 
 	// ── Safety pill + log popover ─────────────────────────────────────────────
 	pill := doc.Call("createElement", "button")

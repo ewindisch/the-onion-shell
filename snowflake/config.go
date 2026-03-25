@@ -24,8 +24,11 @@ type Config struct {
 }
 
 // DefaultConfig returns a default Snowflake configuration for WASM/browser contexts.
-// Uses AMP cache rendezvous by default — works in most censored regions without
-// embedded credentials. For China/GFW, switch to RendezvousSQS with a valid SQS queue.
+// Uses direct HTTPS rendezvous — AMP cache rendezvous does not work in browser
+// contexts because the AMP CDN sets Access-Control-Allow-Origin to the broker URL
+// rather than the requesting origin, causing a CORS block.
+// For China/GFW where direct HTTPS to the broker is blocked, use RendezvousSQS
+// with a valid SQS queue (write to cap/$id/config before dialing).
 func DefaultConfig() Config {
 	return Config{
 		BrokerURL:    "https://snowflake-broker.torproject.net/",
@@ -39,8 +42,8 @@ func DefaultConfig() Config {
 			"stun:stun.cloudflare.com:443",
 		},
 		KeepLocalAddresses: false,
-		Max:                2,
+		Max:                3,
 		UTLSClientID:       "",
-		RendezvousType:     RendezvousAMP,
+		RendezvousType:     RendezvousDirect,
 	}
 }

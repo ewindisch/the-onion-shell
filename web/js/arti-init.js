@@ -39,5 +39,8 @@ if (window.__oshCaps?.ok) {
         document.dispatchEvent(new Event('arti-ready'));
     } catch (e) {
         console.error('[Arti] Failed to initialize:', e);
+        // Signal failure so boot.js can fail fast instead of polling 30 s.
+        window.__artiFailed = true;
+        document.dispatchEvent(new Event('arti-failed'));
     }
 }

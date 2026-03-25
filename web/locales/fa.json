@@ -77,6 +77,7 @@
   "dialing.step_snowflake": "اتصال از طریق Snowflake",
   "dialing.step_bootstrap": "راه‌اندازی شبکه Tor",
   "dialing.step_connected": "متصل شد",
+  "dialing.cancel": "لغو",
   "dialing.connected_flash": "به Tor متصل شدید!",
   "dialing.step_config": "Selecting connection method",
   "connconf.title": "How do you connect to the internet?",

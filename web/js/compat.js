@@ -133,8 +133,20 @@
     if (typeof window.__NativeMO !== 'undefined') {
         caps._mo  = window.__NativeMO;
         caps._reg = window.__moRegistry || [];
-        try { delete window.__NativeMO;   } catch (_) {}
-        try { delete window.__moRegistry; } catch (_) {}
+        // Restore window.MutationObserver to the native so that any code using
+        // window.MutationObserver directly (including the nativeMutationObserver()
+        // fallback in Go's sponsor.go) gets the real constructor, not PatchedMO.
+        try { window.MutationObserver = window.__NativeMO; } catch (_) {}
+        // Replace __moRegistry with a no-op stub instead of deleting it.
+        // PatchedMO's constructor still calls window.__moRegistry.push() — if
+        // anything slips through after cleanup, a no-op push prevents the
+        // "can't access property 'push', window.__moRegistry is undefined" panic
+        // that crashes the Go WASM kernel (boot exit code 2).
+        // Keep __moRegistry as a real empty Array so compiled code that
+        // reads .length, iterates entries, or calls Array.isArray() on it
+        // continues to work without triggering tamper-detection logic.
+        try { window.__moRegistry = []; } catch (_) {}
+        try { delete window.__NativeMO; } catch (_) {}
     }
     if (typeof window.__oshNatives !== 'undefined') {
         caps._natives = window.__oshNatives;

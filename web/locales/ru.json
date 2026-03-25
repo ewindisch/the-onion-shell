@@ -83,6 +83,7 @@
   "dialing.step_snowflake":  "Дозвон через Snowflake",
   "dialing.step_bootstrap":  "Подключение к сети Tor",
   "dialing.step_connected":  "Подключено",
+  "dialing.cancel": "Отмена",
   "dialing.connected_flash": "Вы в сети Tor!",
 
   "dialing.step_config": "Selecting connection method",

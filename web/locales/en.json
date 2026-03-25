@@ -75,6 +75,7 @@
   "dialing.step_snowflake": "Dialing Snowflake",
   "dialing.step_bootstrap": "Bootstrapping Tor network",
   "dialing.step_connected": "Connected",
+  "dialing.cancel": "Cancel",
   "dialing.connected_flash": "You've got Tor!",
 
   "connconf.title":                   "How do you connect to the internet?",

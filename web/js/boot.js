@@ -350,6 +350,74 @@
         window.__wfs = new WanixHandle(port);
     }
 
+    // ── Tor connection (reusable) ───────────────────────────────────────────
+
+    // Tracks the last userConfig so reconnect can reuse it.
+    let _lastUserConfig = null;
+
+    /**
+     * connectTor — dial Snowflake + bootstrap Tor.  Cancellable via header
+     * button or the returned cancel function.  Resolves on success, rejects
+     * on cancel/error.  Wires the header button through the lifecycle.
+     */
+    async function connectTor(userConfig) {
+        _lastUserConfig = userConfig;
+        const wfs = window.__wfs;
+
+        let _cancel = null;
+        const cancelSignal = new Promise((_, reject) => {
+            _cancel = () => reject(new Error('Cancelled'));
+        });
+
+        // Header button: cancel during connection
+        window.__oshUI?.setButton?.('✕', 'Cancel connection', () => { _cancel?.(); });
+
+        try {
+            const { sfCapID } = await Promise.race([
+                dialSnowflake(wfs, userConfig),
+                cancelSignal,
+            ]);
+
+            await Promise.race([
+                bootstrapTor(sfCapID, () => {}),
+                cancelSignal,
+            ]);
+
+            // Connected — header button becomes "↻" (new circuit).
+            window.__oshUI?.setButton?.('↻', 'New circuit', async () => {
+                if (window.torBridge) await window.torBridge.newCircuit();
+            });
+            window.__oshUI?.setState?.('connected');
+        } catch (e) {
+            if (e.message === 'Cancelled') {
+                window.__oshUI?.setState?.('idle');
+                setConnectButton();
+            } else {
+                window.__oshUI?.setState?.('error');
+                setConnectButton();
+            }
+            throw e;
+        }
+    }
+
+    /** Set the header button to "Connect" — clicking re-runs connectTor. */
+    function setConnectButton() {
+        window.__oshUI?.setButton?.('⟳', 'Connect to Tor', async () => {
+            try {
+                const cfg = _lastUserConfig || await window.showConnectionConfig();
+                if (!cfg) return;
+                await connectTor(cfg);
+                termWriteln(`\x1b[1;32mConnected to Tor.\x1b[0m`);
+            } catch (e) {
+                if (e.message === 'Cancelled') {
+                    termWriteln(`\x1b[1;33mConnection cancelled.\x1b[0m`);
+                } else {
+                    termWriteln(`\x1b[1;31mConnection failed: ${e.message}\x1b[0m`);
+                }
+            }
+        });
+    }
+
     // ── Snowflake dial ────────────────────────────────────────────────────────
 
     // ── Sponsor gate ──────────────────────────────────────────────────────────
@@ -751,6 +819,26 @@
             return;
         }
 
+        if (tokens[0] === 'connect') {
+            if (window.torBridge?.artiBridge && window.__oshUI) {
+                try {
+                    const cfg = _lastUserConfig || await window.showConnectionConfig();
+                    if (!cfg) { termWriteln('Cancelled.'); return; }
+                    await connectTor(cfg);
+                    termWriteln(`\x1b[1;32mConnected to Tor.\x1b[0m`);
+                } catch (e) {
+                    if (e.message === 'Cancelled') {
+                        termWriteln(`\x1b[1;33mConnection cancelled.\x1b[0m`);
+                    } else {
+                        termWriteln(`\x1b[1;31mConnection failed: ${e.message}\x1b[0m`);
+                    }
+                }
+            } else {
+                termWriteln('\x1b[1;31mTor bridge not available.\x1b[0m');
+            }
+            return;
+        }
+
         if (tokens[0] === 'ladybird' || tokens[0] === 'browser') {
             const url = tokens[1] || 'about:blank';
             window.LadybirdTab?.showBrowser();
@@ -764,6 +852,7 @@
             termWriteln('\x1b[0;32mssh-keygen [-s] [-C comment]\x1b[0m — generate ed25519 key (-s to save)');
             termWriteln('\x1b[0;32mssh-import [-s] [-C comment]\x1b[0m — import PEM private key');
             termWriteln('\x1b[0;32mkeys\x1b[0m — list loaded and saved SSH keys');
+            termWriteln('\x1b[0;32mconnect\x1b[0m — connect (or reconnect) to Tor');
             termWriteln('\x1b[0;32mladybird [url]\x1b[0m — open browser tab');
             termWriteln(t('boot.help_help'));
             return;
@@ -1126,7 +1215,12 @@
             // arti-init.js started loading on page load; typical load time is
             // well under the time the user spends reading disclaimer + config.
             if (!window.arti) {
-                const ok = await waitFor(() => window.arti, 'arti-ready', 30_000);
+                if (window.__artiFailed) throw new Error('Arti WASM failed to initialize (check console for details)');
+                const ok = await Promise.race([
+                    waitFor(() => window.arti, 'arti-ready', 30_000),
+                    new Promise((_, reject) => document.addEventListener('arti-failed', () =>
+                        reject(new Error('Arti WASM failed to initialize (check console for details)')), { once: true })),
+                ]);
                 if (!ok) throw new Error('Arti WASM did not load within 30 s');
             }
             dialing.step('arti');
@@ -1170,37 +1264,15 @@
             await setupVFS();
 
             // ── Cancellable connection phase ─────────────────────────────────
-            // Header button shows "✕" (cancel) during Snowflake + bootstrap.
-            // Dialing modal also shows a Cancel button.
-            let _cancelBoot = null;
-            const bootCancelSignal = new Promise((_, reject) => {
-                _cancelBoot = () => reject(new Error('Cancelled'));
-            });
-
-            window.__oshUI?.setButton?.('✕', 'Cancel connection', () => { _cancelBoot?.(); });
-
-            // Dial Snowflake then bootstrap Tor (cancellable)
             dialing.step('snowflake');
             dialing.showCancel();
-            const { sfCapID } = await Promise.race([
-                dialSnowflake(window.__wfs, userConfig),
-                dialing.cancelSignal,
-                bootCancelSignal,
-            ]);
 
-            dialing.step('bootstrap');
+            // Race connectTor against the dialing modal's cancel button.
             await Promise.race([
-                bootstrapTor(sfCapID, (frac, msg) => dialing.progress(frac, msg)),
+                connectTor(userConfig),
                 dialing.cancelSignal,
-                bootCancelSignal,
             ]);
             dialing.hideCancel();
-
-            // Connected — header button becomes "↻" (new circuit).
-            window.__oshUI?.setButton?.('↻', 'New circuit', async () => {
-                if (window.torBridge) await window.torBridge.newCircuit();
-            });
-            window.__oshUI?.setState?.('connected');
 
             // "You've got Tor!" moment — complete() animates then resolves
             await dialing.complete();
@@ -1214,7 +1286,7 @@
             if (msg === 'Cancelled') {
                 termWriteln(`\r\n\x1b[1;33mConnection cancelled.\x1b[0m`);
                 window.__oshUI?.setState?.('idle');
-                window.__oshUI?.setButton?.('↻', 'New circuit', null); // disabled until reconnect
+                setConnectButton();
                 await dialing?.dismiss();
                 startShell();
                 fitAddon?.fit();

@@ -83,6 +83,7 @@
   "dialing.step_snowflake":  "拨号 Snowflake",
   "dialing.step_bootstrap":  "启动 Tor 网络",
   "dialing.step_connected":  "已连接",
+  "dialing.cancel": "取消",
   "dialing.connected_flash": "已接入 Tor！",
 
   "dialing.step_config": "Selecting connection method",

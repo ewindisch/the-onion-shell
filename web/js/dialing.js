@@ -1,28 +1,26 @@
 /**
- * dialing.js — AOL-style dialing modal for Osh.
+ * dialing.js — AOL-style dialing modal + persistent connection manager for Osh.
  *
- * Shows during boot with animated step indicators and a progress bar.
+ * During boot the modal shows animated step indicators and a progress bar.
+ * After connection it stays in the DOM (hidden) and can be re-opened from the
+ * status chip to manage the connection: New Circuit, Disconnect, Retry, etc.
  *
  * Usage:
  *   const dialing = new OshDialingModal();
- *   dialing.show();
- *   dialing.step('arti');
- *   dialing.step('kernel');
+ *   dialing.show();                        // full-screen boot modal
  *   dialing.step('snowflake');
- *   dialing.step('bootstrap');
  *   dialing.progress(0.47, 'Loading descriptors');
- *   await dialing.complete();   // "You've got Tor!" → fade out
- *   dialing.error('msg');       // mark current step failed, stop spinner
- *   dialing.dismiss();          // force-dismiss (e.g. user declined)
+ *   await dialing.complete();              // flash → hide (stays in DOM)
+ *   dialing.toggle();                      // re-open from status chip
+ *   dialing.setActions([{ label: 'New Circuit', handler: fn }]);
+ *   dialing.setCircuitInfo('bridge: Snowflake\nstreams: 1');
+ *   dialing.dismiss();                     // hide (stays in DOM)
  */
 
 (function () {
     'use strict';
 
-    // Steps in order — each becomes active as boot progresses.
     const STEP_KEYS = ['init', 'config', 'arti', 'kernel', 'snowflake', 'bootstrap', 'connected'];
-
-    // Spinner frames cycling on the active step icon.
     const SPINNER = ['◌', '◔', '◑', '◕'];
 
     function t(key, params) {
@@ -31,12 +29,16 @@
 
     function el(tag, cls, text) {
         const e = document.createElement(tag);
-        if (cls)       e.className   = cls;
+        if (cls) e.className = cls;
         if (text != null) e.textContent = text;
         return e;
     }
 
-    // Step key → i18n label key mapping (used for re-labelling on locale change)
+    /** Remove all children from a DOM element (safe alternative to innerHTML=''). */
+    function clearChildren(node) {
+        while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
     const STEP_LABELS = [
         ['init',      'dialing.step_init'],
         ['config',    'dialing.step_config'],
@@ -51,84 +53,142 @@
         constructor() {
             this._currentStep   = null;
             this._backdrop      = null;
-            this._stepEls       = {};   // key → { row, icon, text }
+            this._stepsEl       = null;
+            this._stepEls       = {};
             this._progressWrap  = null;
             this._progressBar   = null;
             this._progressLabel = null;
+            this._actionsEl     = null;
+            this._circuitEl     = null;
             this._cancelBtn     = null;
-            this._cancelResolve = null; // resolves the cancel promise
+            this._cancelPromise = null;
+            this._cancelReject  = null;
+            this._confirmTimer  = null;
+            this._confirmId     = null;
             this._spinnerTimer  = null;
             this._spinnerFrame  = 0;
             this._localeHandler = null;
+            this._connecting    = false;
+            this._built         = false;
         }
 
         // ── Public API ────────────────────────────────────────────────────────
 
+        /** Show the modal (full-screen boot backdrop). */
         show() {
-            this._build();
-            document.body.appendChild(this._backdrop);
+            if (!this._built) {
+                this._build();
+                document.body.appendChild(this._backdrop);
+                this._built = true;
+            }
+            this._backdrop.className = 'dialing-backdrop';
+            this._backdrop.style.display = '';
             this._activateStep('init');
             this._startSpinner();
+            this._connecting = true;
 
-            // Re-label once i18n catalogue is ready (initial locale load is async)
-            window.i18nReady?.then(() => this._relabel());
-
-            // Re-label whenever the user switches locale
-            this._localeHandler = () => this._relabel();
-            window.addEventListener('i18n-locale-changed', this._localeHandler);
+            if (!this._localeHandler) {
+                window.i18nReady?.then(() => this._relabel());
+                this._localeHandler = () => this._relabel();
+                window.addEventListener('i18n-locale-changed', this._localeHandler);
+            }
 
             return this;
         }
 
+        /** Show the modal with a lighter backdrop (for post-boot toggle). */
+        showAsPanel() {
+            if (!this._built) {
+                this._build();
+                document.body.appendChild(this._backdrop);
+                this._built = true;
+            }
+            this._backdrop.className = 'dialing-backdrop dialing-backdrop--light';
+            this._backdrop.style.display = '';
+        }
+
         /** Advance to the named step, marking the previous one done. */
         step(key) {
+            this._connecting = true;
             this._activateStep(key);
             if (key === 'bootstrap') {
                 this._progressWrap.style.display = '';
             }
         }
 
-        /** Update the progress bar (frac 0–1) during the bootstrap step. */
+        /** Update the progress bar (frac 0–1) and optionally the step text. */
         progress(frac, msg) {
             const pct = Math.round(frac * 100);
-            if (this._progressBar)  this._progressBar.style.width  = pct + '%';
+            if (this._progressBar) this._progressBar.style.width = pct + '%';
             if (this._progressLabel) this._progressLabel.textContent = pct + '%';
+            if (msg) this.setStepText(msg);
         }
 
         /** Mark current step as failed, stop spinner. Modal stays visible. */
         error(msg) {
+            this._connecting = false;
             this._stopSpinner();
             const s = this._stepEls[this._currentStep];
             if (s) {
-                s.row.className    = 'dialing-step dialing-step--error';
+                s.row.className = 'dialing-step dialing-step--error';
                 s.icon.textContent = '✗';
+            }
+            if (msg && this._circuitEl) {
+                this._circuitEl.textContent = msg;
+                this._circuitEl.style.display = '';
             }
         }
 
-        /** Flash "You've got Tor!", then fade out. Returns a Promise. */
+        /** Flash "You've got Tor!", then hide (stays in DOM). Returns a Promise. */
         async complete() {
+            this._connecting = false;
             this._stopSpinner();
 
-            // Mark bootstrap done, connected done
             this._markDone(this._currentStep);
             this._activateStep('connected');
             this._markDone('connected');
 
-            // "You've got Tor!" flash
             const box = this._backdrop.querySelector('.dialing-box');
+            let flash = null;
             if (box) {
-                const flash = el('div', 'dialing-connected-flash', t('dialing.connected_flash'));
+                flash = el('div', 'dialing-connected-flash', t('dialing.connected_flash'));
                 box.appendChild(flash);
             }
 
             await new Promise(r => setTimeout(r, 1200));
-            return this._fadeOut();
+            if (flash) flash.remove();
+            this._hide();
         }
 
-        /**
-         * Returns a Promise that rejects with Error('Cancelled') if the user
-         * clicks the Cancel button.  Use with Promise.race() to abort operations.
-         */
+        /** Hide the modal (stays in DOM for re-opening). */
+        dismiss() {
+            this._stopSpinner();
+            this._hide();
+        }
+
+        /** Toggle visibility. Refuses to hide during connecting. */
+        toggle() {
+            if (!this._built) return;
+            if (this.isVisible()) {
+                if (this._connecting) return;
+                this._hide();
+            } else {
+                this.showAsPanel();
+            }
+        }
+
+        /** Whether the modal is currently visible. */
+        isVisible() {
+            return this._built && this._backdrop.style.display !== 'none';
+        }
+
+        /** Reset the cancel signal for reuse across connections. */
+        resetCancel() {
+            this._cancelPromise = null;
+            this._cancelReject = null;
+        }
+
+        /** Returns a Promise that rejects on Cancel click. Reset with resetCancel(). */
         get cancelSignal() {
             if (!this._cancelPromise) {
                 this._cancelPromise = new Promise((_, reject) => {
@@ -138,42 +198,101 @@
             return this._cancelPromise;
         }
 
-        /** Show the cancel button (call during cancellable phases). */
-        showCancel() {
-            if (this._cancelBtn) this._cancelBtn.style.display = '';
+        showCancel() { if (this._cancelBtn) this._cancelBtn.style.display = ''; }
+        hideCancel() { if (this._cancelBtn) this._cancelBtn.style.display = 'none'; }
+
+        /** Replace the action button row. Each action: { label, handler, style?, id?, confirm?, confirmText? }. */
+        setActions(actions) {
+            if (!this._actionsEl) return;
+            if (this._confirmTimer) { clearTimeout(this._confirmTimer); this._confirmTimer = null; }
+            this._confirmId = null;
+            clearChildren(this._actionsEl);
+            if (!actions || actions.length === 0) {
+                this._actionsEl.style.display = 'none';
+                return;
+            }
+            this._actionsEl.style.display = '';
+            for (const action of actions) {
+                const btn = el('button', 'dialing-action', action.label);
+                if (action.style === 'danger') btn.classList.add('dialing-action--danger');
+                btn.addEventListener('click', () => {
+                    if (action.confirm && !this._handleConfirm(action, btn)) return;
+                    action.handler();
+                });
+                this._actionsEl.appendChild(btn);
+            }
         }
 
-        /** Hide the cancel button (call during non-cancellable phases). */
-        hideCancel() {
-            if (this._cancelBtn) this._cancelBtn.style.display = 'none';
+        /** Show circuit info below the step list. */
+        setCircuitInfo(text) {
+            if (!this._circuitEl) return;
+            if (text) {
+                this._circuitEl.textContent = text;
+                this._circuitEl.style.display = '';
+            } else {
+                this._circuitEl.textContent = '';
+                this._circuitEl.style.display = 'none';
+            }
         }
 
-        /** Force dismiss without the complete animation. Returns a Promise. */
-        dismiss() {
+        /** Update the active step's text label. */
+        setStepText(text) {
+            const s = this._stepEls[this._currentStep];
+            if (s && text) s.text.textContent = text;
+        }
+
+        /** Fade steps to indicate they're secondary (connected state). */
+        fadeSteps(fade) {
+            if (this._stepsEl) this._stepsEl.style.opacity = fade ? '0.4' : '';
+        }
+
+        /** Reset all steps to pending state (for reconnect). */
+        resetSteps() {
+            this._connecting = false;
             this._stopSpinner();
-            return this._fadeOut();
+            for (const [key] of STEP_LABELS) {
+                const s = this._stepEls[key];
+                if (s) {
+                    s.row.className = 'dialing-step dialing-step--pending';
+                    s.icon.textContent = '·';
+                }
+            }
+            this._currentStep = null;
+            if (this._progressWrap) this._progressWrap.style.display = 'none';
+            if (this._progressBar) this._progressBar.style.width = '0%';
+            if (this._progressLabel) this._progressLabel.textContent = '0%';
+            this.fadeSteps(false);
+            this.setCircuitInfo(null);
         }
 
         // ── Internal ──────────────────────────────────────────────────────────
 
+        _hide() {
+            if (this._backdrop) this._backdrop.style.display = 'none';
+        }
+
         _build() {
             this._backdrop = el('div', 'dialing-backdrop');
+            this._backdrop.addEventListener('click', (e) => {
+                if (e.target === this._backdrop && !this._connecting) this._hide();
+            });
 
             const modal = el('div', 'dialing-modal');
 
-            // Header: logo
             const header = el('div', 'dialing-header');
-            const logo   = el('div', 'dialing-logo', '🧅 The Onion Shell');
+            const logo = el('div', 'dialing-logo', '🧅 The Onion Shell');
             header.appendChild(logo);
+            const minBtn = el('button', 'dialing-minimize', '—');
+            minBtn.title = 'Minimize';
+            minBtn.addEventListener('click', () => this._hide());
+            header.appendChild(minBtn);
 
-            // Connection box
-            const box      = el('div', 'dialing-box');
+            const box = el('div', 'dialing-box');
             const boxTitle = el('div', 'dialing-box-title', t('dialing.connecting'));
 
-            // Step list
             const stepsEl = el('div', 'dialing-steps');
             for (const [key, labelKey] of STEP_LABELS) {
-                const row  = el('div', 'dialing-step dialing-step--pending');
+                const row = el('div', 'dialing-step dialing-step--pending');
                 const icon = el('span', 'dialing-step-icon', '·');
                 const text = el('span', 'dialing-step-text', t(labelKey));
                 row.appendChild(icon);
@@ -181,19 +300,22 @@
                 stepsEl.appendChild(row);
                 this._stepEls[key] = { row, icon, text };
             }
+            this._stepsEl = stepsEl;
 
-            // Progress bar (hidden until 'bootstrap' step)
-            const progressWrap  = el('div', 'dialing-progress-wrap');
+            const circuitEl = el('div', 'dialing-circuit');
+            circuitEl.style.display = 'none';
+            this._circuitEl = circuitEl;
+
+            const progressWrap = el('div', 'dialing-progress-wrap');
             progressWrap.style.display = 'none';
             const progressTrack = el('div', 'dialing-progress-track');
-            this._progressBar   = el('div', 'dialing-progress-bar');
+            this._progressBar = el('div', 'dialing-progress-bar');
             progressTrack.appendChild(this._progressBar);
             this._progressLabel = el('div', 'dialing-progress-label', '0%');
             progressWrap.appendChild(progressTrack);
             progressWrap.appendChild(this._progressLabel);
             this._progressWrap = progressWrap;
 
-            // Cancel button (hidden initially, shown during cancellable phases)
             const cancelBtn = el('button', 'dialing-cancel', t('dialing.cancel') || 'Cancel');
             cancelBtn.style.display = 'none';
             cancelBtn.addEventListener('click', () => {
@@ -201,10 +323,16 @@
             });
             this._cancelBtn = cancelBtn;
 
+            const actionsEl = el('div', 'dialing-actions');
+            actionsEl.style.display = 'none';
+            this._actionsEl = actionsEl;
+
             box.appendChild(boxTitle);
             box.appendChild(stepsEl);
+            box.appendChild(circuitEl);
             box.appendChild(progressWrap);
             box.appendChild(cancelBtn);
+            box.appendChild(actionsEl);
 
             modal.appendChild(header);
             modal.appendChild(box);
@@ -212,25 +340,25 @@
         }
 
         _activateStep(key) {
-            // Mark the previously active step done
             if (this._currentStep && this._currentStep !== key) {
                 this._markDone(this._currentStep);
             }
             this._currentStep = key;
             const s = this._stepEls[key];
             if (!s) return;
-            s.row.className    = 'dialing-step dialing-step--active';
+            s.row.className = 'dialing-step dialing-step--active';
             s.icon.textContent = SPINNER[this._spinnerFrame];
         }
 
         _markDone(key) {
             const s = this._stepEls[key];
             if (!s) return;
-            s.row.className    = 'dialing-step dialing-step--done';
+            s.row.className = 'dialing-step dialing-step--done';
             s.icon.textContent = '✓';
         }
 
         _startSpinner() {
+            if (this._spinnerTimer) return;
             this._spinnerTimer = setInterval(() => {
                 this._spinnerFrame = (this._spinnerFrame + 1) % SPINNER.length;
                 const s = this._stepEls[this._currentStep];
@@ -257,24 +385,24 @@
             }
         }
 
-        _fadeOut() {
-            if (this._localeHandler) {
-                window.removeEventListener('i18n-locale-changed', this._localeHandler);
-                this._localeHandler = null;
+        _handleConfirm(action, btn) {
+            if (this._confirmId === action.id) {
+                this._confirmId = null;
+                if (this._confirmTimer) { clearTimeout(this._confirmTimer); this._confirmTimer = null; }
+                return true;
             }
-            return new Promise((resolve) => {
-                this._backdrop.classList.add('dialing-backdrop--fading');
-                let done = false;
-                const cleanup = () => {
-                    if (done) return;
-                    done = true;
-                    this._backdrop.remove();
-                    resolve();
-                };
-                this._backdrop.addEventListener('animationend', cleanup, { once: true });
-                // Fallback: if animationend never fires (prefers-reduced-motion), clean up anyway.
-                setTimeout(cleanup, 350);
-            });
+            this._confirmId = action.id;
+            const origText = btn.textContent;
+            const origClass = btn.className;
+            btn.textContent = action.confirmText || 'Confirm? Sessions will close';
+            btn.className = 'dialing-action dialing-action--confirm';
+            this._confirmTimer = setTimeout(() => {
+                btn.textContent = origText;
+                btn.className = origClass;
+                this._confirmId = null;
+                this._confirmTimer = null;
+            }, 3000);
+            return false;
         }
     }
 

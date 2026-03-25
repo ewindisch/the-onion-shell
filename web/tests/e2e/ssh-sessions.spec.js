@@ -84,7 +84,7 @@ test.describe.serial('Tor auto-connect and SSH sessions', () => {
         // Pre-accept the disclaimer on every navigation (including SW-triggered
         // reloads).  Without this, the kernel loads in > 3 s and the disclaimer
         // appears after the test's 3-second isVisible check, blocking boot
-        // indefinitely while the test waits for tsw-connected.
+        // indefinitely while the test waits for the shell prompt.
         await sharedPage.addInitScript(() => {
             document.cookie = 'osh-accepted=1; SameSite=Strict; max-age=31536000';
         });
@@ -103,17 +103,19 @@ test.describe.serial('Tor auto-connect and SSH sessions', () => {
         await sharedPage.waitForSelector('#terminal', { timeout: 15_000 });
 
         console.log('[test] Waiting for Tor bootstrap (up to 21 minutes)…');
-        await sharedPage.waitForSelector('#tor-status-widget.tsw-connected', {
-            timeout: BOOTSTRAP_TIMEOUT_MS,
-        });
-        console.log('[test] Status widget: connected');
+        await sharedPage.waitForFunction(
+            () => window.torBridge?.getStatus?.()?.bootstrapped === true,
+            { timeout: BOOTSTRAP_TIMEOUT_MS },
+        );
+        console.log('[test] Tor bootstrapped');
 
-        const promptSeen = await pollUntil(async () => {
-            const lines = await termLines(sharedPage);
-            return lines.some(l => l.includes('$'));
-        }, 60_000);
-        expect(promptSeen, 'Shell prompt never appeared after Tor connected').toBeTruthy();
-        console.log('[test] Shell prompt visible — boot complete');
+        // Wait for shell to be ready (boot sequence complete).
+        // window.__wanixReady is set by Go WASM and kept for test infrastructure.
+        await sharedPage.waitForFunction(
+            () => window.__wanixReady === true,
+            { timeout: 60_000 },
+        );
+        console.log('[test] Boot complete');
     });
 
     // ── Test 2: First SSH connection (includes host-key TOFU prompt) ──────────

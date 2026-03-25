@@ -23,6 +23,7 @@
     // Set to true only when Go WASM calls _wasmReady() from inside the WASM boundary.
     // assertSponsorPresent() checks this instead of window.__wanixReady.
     let _wasmBooted = false;
+    let dialing = null;   // OshDialingModal instance — persistent for the session
 
     /** Shorthand — falls back to key if i18n not yet loaded. */
     function t(key, params) {
@@ -354,69 +355,130 @@
 
     // Tracks the last userConfig so reconnect can reuse it.
     let _lastUserConfig = null;
+    let _connectingPromise = null;
+
+    /** Format circuit info object as readable key: value lines. */
+    function formatCircuitInfo(info) {
+        if (!info) return '';
+        if (typeof info === 'string') return info;
+        return Object.keys(info).map(k => `${k}: ${info[k]}`).join('\n');
+    }
 
     /**
-     * connectTor — dial Snowflake + bootstrap Tor.  Cancellable via header
-     * button or the returned cancel function.  Resolves on success, rejects
-     * on cancel/error.  Wires the header button through the lifecycle.
+     * connectTor — dial Snowflake + bootstrap Tor.  Cancellable via the
+     * dialing modal's cancel button.  Promise-based reentrancy guard prevents
+     * concurrent invocations from modal, shell, and header.
      */
-    async function connectTor(userConfig) {
+    function connectTor(userConfig) {
+        if (_connectingPromise) return _connectingPromise;
+        _connectingPromise = _doConnectTor(userConfig).finally(() => { _connectingPromise = null; });
+        return _connectingPromise;
+    }
+
+    async function _doConnectTor(userConfig) {
         _lastUserConfig = userConfig;
         const wfs = window.__wfs;
 
-        let _cancel = null;
-        const cancelSignal = new Promise((_, reject) => {
-            _cancel = () => reject(new Error('Cancelled'));
-        });
+        // Reset cancel signal for this connection attempt.
+        if (dialing) dialing.resetCancel();
 
-        // Header button: cancel during connection
-        window.__oshUI?.setButton?.('✕', 'Cancel connection', () => { _cancel?.(); });
+        // Show cancel action in modal.
+        if (dialing) {
+            dialing.resetSteps();
+            dialing.setActions([{ label: t('dialing.cancel') || 'Cancel', handler: () => {
+                if (dialing._cancelReject) dialing._cancelReject();
+            }}]);
+            dialing.showCancel();
+        }
 
         try {
             const { sfCapID } = await Promise.race([
                 dialSnowflake(wfs, userConfig),
-                cancelSignal,
+                dialing ? dialing.cancelSignal : new Promise(() => {}),
             ]);
 
             await Promise.race([
-                bootstrapTor(sfCapID, () => {}),
-                cancelSignal,
+                bootstrapTor(sfCapID, (frac, msg) => {
+                    if (dialing) {
+                        dialing.progress(frac, msg);
+                    }
+                }),
+                dialing ? dialing.cancelSignal : new Promise(() => {}),
             ]);
 
-            // Connected — header button becomes "↻" (new circuit).
-            window.__oshUI?.setButton?.('↻', 'New circuit', async () => {
-                if (window.torBridge) await window.torBridge.newCircuit();
-            });
+            // Connected — show circuit info and action buttons in modal.
             window.__oshUI?.setState?.('connected');
+            const circuitInfo = await window.torBridge.getCircuitInfo();
+            if (dialing) {
+                dialing.hideCancel();
+                dialing.fadeSteps(true);
+                dialing.setCircuitInfo(formatCircuitInfo(circuitInfo));
+                dialing.setActions([
+                    { label: 'New Circuit', handler: async () => {
+                        if (window.torBridge) {
+                            await window.torBridge.newCircuit();
+                            const newInfo = await window.torBridge.getCircuitInfo();
+                            dialing.setCircuitInfo(formatCircuitInfo(newInfo));
+                        }
+                    }},
+                    { label: 'Disconnect Tor', style: 'danger', id: 'disconnect', confirm: true,
+                      confirmText: 'Confirm? Sessions will close',
+                      handler: () => {
+                        window.__oshUI?.setState?.('idle');
+                        if (dialing) {
+                            dialing.resetSteps();
+                            dialing.setCircuitInfo(null);
+                            dialing.setActions([
+                                { label: 'Connect', handler: async () => {
+                                    const cfg = _lastUserConfig || await window.showConnectionConfig();
+                                    if (cfg) {
+                                        dialing.show();
+                                        try { await connectTor(cfg); } catch (_) {}
+                                    }
+                                }},
+                                { label: 'Change…', handler: async () => {
+                                    const cfg = await window.showConnectionConfig();
+                                    if (cfg) {
+                                        dialing.show();
+                                        try { await connectTor(cfg); } catch (_) {}
+                                    }
+                                }},
+                            ]);
+                        }
+                    }},
+                ]);
+            }
         } catch (e) {
             if (e.message === 'Cancelled') {
                 window.__oshUI?.setState?.('idle');
-                setConnectButton();
             } else {
                 window.__oshUI?.setState?.('error');
-                setConnectButton();
+            }
+            if (dialing) {
+                dialing.hideCancel();
+                dialing.setActions([
+                    { label: 'Retry', handler: async () => {
+                        dialing.show();
+                        try { await connectTor(_lastUserConfig); } catch (_) {}
+                    }},
+                    { label: 'Reconfigure…', handler: async () => {
+                        const cfg = await window.showConnectionConfig();
+                        if (cfg) {
+                            dialing.show();
+                            try { await connectTor(cfg); } catch (_) {}
+                        }
+                    }},
+                ]);
             }
             throw e;
         }
     }
 
-    /** Set the header button to "Connect" — clicking re-runs connectTor. */
-    function setConnectButton() {
-        window.__oshUI?.setButton?.('⟳', 'Connect to Tor', async () => {
-            try {
-                const cfg = _lastUserConfig || await window.showConnectionConfig();
-                if (!cfg) return;
-                await connectTor(cfg);
-                termWriteln(`\x1b[1;32mConnected to Tor.\x1b[0m`);
-            } catch (e) {
-                if (e.message === 'Cancelled') {
-                    termWriteln(`\x1b[1;33mConnection cancelled.\x1b[0m`);
-                } else {
-                    termWriteln(`\x1b[1;31mConnection failed: ${e.message}\x1b[0m`);
-                }
-            }
-        });
-    }
+    // ── Status chip click handler ────────────────────────────────────────────
+
+    document.addEventListener('osh-status-click', () => {
+        if (dialing) dialing.toggle();
+    });
 
     // ── Snowflake dial ────────────────────────────────────────────────────────
 
@@ -502,9 +564,6 @@
 
         termWrite('\r' + ' '.repeat(70) + '\r'); // clear progress line
         termWriteln(`\x1b[1;32m${t('boot.tor_connected')}\x1b[0m`);
-
-        const circuitInfo = await window.torBridge.getCircuitInfo();
-        window.__oshUI?.setCircuit?.(circuitInfo);
     }
 
     // ── SSH key management helpers ──────────────────────────────────────────
@@ -820,12 +879,14 @@
         }
 
         if (tokens[0] === 'connect') {
-            if (window.torBridge?.artiBridge && window.__oshUI) {
+            if (window.torBridge?.artiBridge && dialing) {
                 try {
                     const cfg = _lastUserConfig || await window.showConnectionConfig();
                     if (!cfg) { termWriteln('Cancelled.'); return; }
+                    dialing.showAsPanel();
                     await connectTor(cfg);
                     termWriteln(`\x1b[1;32mConnected to Tor.\x1b[0m`);
+                    dialing.dismiss();
                 } catch (e) {
                     if (e.message === 'Cancelled') {
                         termWriteln(`\x1b[1;33mConnection cancelled.\x1b[0m`);
@@ -1164,6 +1225,7 @@
 
             // Show AOL-style dialing modal for the full connection sequence
             dialing = new window.OshDialingModal();
+            delete window.OshDialingModal; // prevent external construction
             dialing.show();
 
             termWriteln(`\x1b[1;35m${t('boot.title')}\x1b[0m`);
@@ -1263,18 +1325,11 @@
             // Set up VFS handle
             await setupVFS();
 
-            // ── Cancellable connection phase ─────────────────────────────────
+            // ── Connection phase (connectTor manages modal actions internally) ──
             dialing.step('snowflake');
-            dialing.showCancel();
+            await connectTor(userConfig);
 
-            // Race connectTor against the dialing modal's cancel button.
-            await Promise.race([
-                connectTor(userConfig),
-                dialing.cancelSignal,
-            ]);
-            dialing.hideCancel();
-
-            // "You've got Tor!" moment — complete() animates then resolves
+            // "You've got Tor!" moment — complete() animates then hides modal
             await dialing.complete();
 
             // Start interactive shell; re-fit in case layout settled after WASM boot
@@ -1285,9 +1340,7 @@
             const msg = err.message || String(err);
             if (msg === 'Cancelled') {
                 termWriteln(`\r\n\x1b[1;33mConnection cancelled.\x1b[0m`);
-                window.__oshUI?.setState?.('idle');
-                setConnectButton();
-                await dialing?.dismiss();
+                // connectTor already set idle state and wired Retry/Reconfigure actions
                 startShell();
                 fitAddon?.fit();
             } else {

@@ -100,6 +100,7 @@ class TorBridge {
         this._bootstrapReady = null;
         this._bootstrapResolve = null;
         this._bootstrapReject = null;
+        this._bootstrapped = false;
         this._resetBootstrapGate();
     }
 
@@ -373,6 +374,7 @@ class TorBridge {
         }
 
         // Ungate any pending connectBootstrapped() calls.
+        this._bootstrapped = true;
         this._bootstrapResolve();
         document.dispatchEvent(new CustomEvent('tor-connected', { detail: { sfCapID } }));
     }
@@ -471,8 +473,9 @@ class TorBridge {
     getStatus() {
         return {
             initialized: this.artiBridge !== null,
+            bootstrapped: this._bootstrapped,
             snowflakeConnected: this.snowflakeConn !== null,
-            activeConnections: this.torConnections.size
+            activeConnections: this.torConnections.size,
         };
     }
 }

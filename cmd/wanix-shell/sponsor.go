@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall/js"
@@ -34,15 +33,13 @@ var (
 	_sponsorBodyMoFn js.Func // body MutationObserver callback
 	_sponsorAttrMoFn js.Func // shadow-root element attribute MutationObserver callback
 	_sponsorCheckFn  js.Func // window.__oshSponsorOk — must be stored here to prevent GC
-	_refreshBtnFn    js.Func // refresh button click → invoke uiRefreshCB
+	_statusChipClickFn js.Func // status chip click → dispatch osh-status-click
+	_statusChipKeyFn   js.Func // status chip Enter/Space → dispatch osh-status-click
 
 	// __oshUI exported function handles
 	_uiSetStateFn    js.Func
 	_uiSetProgressFn js.Func
-	_uiSetCircuitFn  js.Func
 	_uiSetGradeFn    js.Func
-	_uiOnRefreshFn   js.Func
-	_uiSetButtonFn   js.Func
 )
 
 // ── JS value references ───────────────────────────────────────────────────────
@@ -59,10 +56,8 @@ var (
 	sponsorElem       js.Value // sponsor <a> inside shadow root
 
 	// Header shadow DOM UI elements
-	statusDotElem    js.Value // status dot <span>
-	statusLabelElem  js.Value // status label <span>
-	refreshBtnElem   js.Value // refresh button <button>
-	tooltipElem      js.Value // circuit tooltip <div>
+	statusDotElem   js.Value // status dot <span>
+	statusLabelElem js.Value // status label <span>
 	safetyPillElem js.Value // security pill <button>
 	safetyLockElem js.Value // lock icon <span> inside pill
 	safetyLogElem  js.Value // log popover <div>
@@ -89,9 +84,6 @@ var (
 var suspiciousPreMO atomic.Bool
 
 // ── UI state ──────────────────────────────────────────────────────────────────
-var (
-	uiRefreshCB js.Value // JS callback registered via window.__oshUI.onRefresh
-)
 
 // safetyLogOpen tracks whether the log popover is visible.
 var safetyLogOpen bool
@@ -186,13 +178,31 @@ func initSponsorFuncs() {
 		}
 		return nil
 	})
-	// Refresh button: invokes the registered JS callback.
-	_refreshBtnFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	// Status chip click: dispatch osh-status-click event for boot.js to toggle the dialing modal.
+	dispatchStatusClick := func() {
 		sponsorMu.RLock()
-		cb := uiRefreshCB
+		doc := sponsorDoc
 		sponsorMu.RUnlock()
-		if !cb.IsUndefined() && !cb.IsNull() {
-			cb.Invoke()
+		if doc.IsUndefined() {
+			return
+		}
+		evtInit := js.Global().Get("Object").New()
+		evtInit.Set("bubbles", false)
+		evtInit.Set("cancelable", false)
+		evt := js.Global().Get("CustomEvent").New("osh-status-click", evtInit)
+		doc.Call("dispatchEvent", evt)
+	}
+	_statusChipClickFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		dispatchStatusClick()
+		return nil
+	})
+	_statusChipKeyFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) > 0 {
+			key := args[0].Get("key").String()
+			if key == "Enter" || key == " " {
+				args[0].Call("preventDefault")
+				dispatchStatusClick()
+			}
 		}
 		return nil
 	})
@@ -334,8 +344,6 @@ func injectSponsor() {
 	sponsorElem = js.Undefined()
 	statusDotElem = js.Undefined()
 	statusLabelElem = js.Undefined()
-	refreshBtnElem = js.Undefined()
-	tooltipElem = js.Undefined()
 	safetyPillElem = js.Undefined()
 	safetyLockElem = js.Undefined()
 	safetyLogElem = js.Undefined()
@@ -369,9 +377,14 @@ func injectSponsor() {
 	styleEl.Set("textContent", headerShadowCSS())
 	shadow.Call("appendChild", styleEl)
 
-	// ── Status wrapper (dot + label + refresh + tooltip) ──────────────────────
+	// ── Status wrapper (dot + label + chevron) — clickable toggle ────────────
 	wrapper := doc.Call("createElement", "div")
 	wrapper.Set("className", "osh-status")
+	wrapper.Set("role", "button")
+	wrapper.Set("tabIndex", 0)
+	wrapper.Call("setAttribute", "aria-expanded", "false")
+	wrapper.Call("addEventListener", "click", _statusChipClickFn)
+	wrapper.Call("addEventListener", "keydown", _statusChipKeyFn)
 
 	dot := doc.Call("createElement", "span")
 	dot.Set("className", "osh-dot osh-dot--idle")
@@ -382,17 +395,10 @@ func injectSponsor() {
 	label.Set("textContent", "Tor")
 	wrapper.Call("appendChild", label)
 
-	refresh := doc.Call("createElement", "button")
-	refresh.Set("className", "osh-refresh")
-	refresh.Set("title", "New circuit")
-	refresh.Set("textContent", "↻")
-	refresh.Set("disabled", true)
-	refresh.Call("addEventListener", "click", _refreshBtnFn)
-	wrapper.Call("appendChild", refresh)
-
-	tooltip := doc.Call("createElement", "div")
-	tooltip.Set("className", "osh-tooltip osh-hidden")
-	wrapper.Call("appendChild", tooltip)
+	chevron := doc.Call("createElement", "span")
+	chevron.Set("className", "osh-chevron")
+	chevron.Set("textContent", "▾")
+	wrapper.Call("appendChild", chevron)
 
 	// ── Sponsor link (before status so it appears on the left) ───────────────
 	// The element is always injected (tamper detection monitors it).
@@ -466,8 +472,6 @@ func injectSponsor() {
 	sponsorElem = sponsorLink
 	statusDotElem = dot
 	statusLabelElem = label
-	refreshBtnElem = refresh
-	tooltipElem = tooltip
 	safetyPillElem = pill
 	safetyLockElem = lockIcon
 	safetyLogElem = safetyLog
@@ -499,8 +503,7 @@ func headerShadowCSS() string {
     border: 1px solid #333;
     transition: border-color 0.2s;
 }
-.osh-status:hover { border-color: #555; }
-.osh-status:hover .osh-tooltip.osh-hidden { display: block !important; }
+.osh-status:hover { border-color: #555; cursor: pointer; }
 .osh-dot {
     width: 8px;
     height: 8px;
@@ -520,37 +523,12 @@ func headerShadowCSS() string {
 .osh-label { color: #ccc; white-space: nowrap; font-size: 0.8rem; }
 .osh-dot--connected + .osh-label { color: #4caf50; }
 .osh-dot--error + .osh-label     { color: #e74c3c; }
-.osh-refresh {
-    background: none;
-    border: none;
-    color: #888;
-    cursor: pointer;
-    font-size: 1rem;
-    line-height: 1;
-    padding: 0 0.1rem;
-    display: inline-flex;
-    align-items: center;
-    transition: color 0.15s, transform 0.15s;
+.osh-chevron {
+    font-size: 0.6rem;
+    color: #666;
+    transition: color 0.15s;
 }
-.osh-refresh:hover  { color: #ccc; transform: rotate(45deg); }
-.osh-refresh:active { transform: rotate(180deg); }
-.osh-refresh:disabled { opacity: 0.4; cursor: default; }
-.osh-tooltip {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    background: #252535;
-    border: 1px solid #444;
-    border-radius: 6px;
-    padding: 0.5rem 0.75rem;
-    font-size: 0.75rem;
-    color: #ccc;
-    white-space: pre;
-    z-index: 1000;
-    pointer-events: none;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-    min-width: 180px;
-}
+.osh-status:hover .osh-chevron { color: #aaa; }
 .osh-hidden { display: none !important; }
 .osh-sponsor {
     color: #f0c040;
@@ -757,37 +735,6 @@ func exportOshUI() {
 	})
 	ui.Set("setProgress", _uiSetProgressFn)
 
-	_uiSetCircuitFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		if len(args) < 1 {
-			return nil
-		}
-		var info string
-		if args[0].Type() == js.TypeString {
-			info = args[0].String()
-		} else {
-			// Format object as readable key: value lines instead of raw JSON.
-			obj := args[0]
-			keys := js.Global().Get("Object").Call("keys", obj)
-			lines := make([]string, keys.Length())
-			for i := 0; i < keys.Length(); i++ {
-				k := keys.Index(i).String()
-				v := obj.Get(k)
-				lines[i] = fmt.Sprintf("%s: %s", k, v.String())
-			}
-			info = strings.Join(lines, "\n")
-		}
-		sponsorMu.RLock()
-		tip := tooltipElem
-		sponsorMu.RUnlock()
-		if !tip.IsUndefined() {
-			tip.Set("textContent", info)
-			// Keep osh-hidden — tooltip is revealed via CSS :hover on the status wrapper.
-			tip.Set("className", "osh-tooltip osh-hidden")
-		}
-		return nil
-	})
-	ui.Set("setCircuit", _uiSetCircuitFn)
-
 	_uiSetGradeFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		if len(args) < 1 {
 			return nil
@@ -812,57 +759,6 @@ func exportOshUI() {
 	})
 	ui.Set("setGrade", _uiSetGradeFn)
 
-	_uiOnRefreshFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		if len(args) < 1 {
-			return nil
-		}
-		sponsorMu.Lock()
-		uiRefreshCB = args[0]
-		sponsorMu.Unlock()
-		// Enable the refresh button now that a callback is wired.
-		sponsorMu.RLock()
-		btn := refreshBtnElem
-		sponsorMu.RUnlock()
-		if !btn.IsUndefined() {
-			btn.Set("disabled", false)
-		}
-		return nil
-	})
-	ui.Set("onRefresh", _uiOnRefreshFn)
-
-	// setButton(text, title, callback) — update the action button's label,
-	// tooltip, and click handler.  Pass null callback to disable.
-	_uiSetButtonFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
-		if len(args) < 2 {
-			return nil
-		}
-		text := args[0].String()
-		title := args[1].String()
-
-		sponsorMu.RLock()
-		btn := refreshBtnElem
-		sponsorMu.RUnlock()
-		if btn.IsUndefined() {
-			return nil
-		}
-		btn.Set("textContent", text)
-		btn.Set("title", title)
-
-		if len(args) >= 3 && args[2].Type() == js.TypeFunction {
-			sponsorMu.Lock()
-			uiRefreshCB = args[2]
-			sponsorMu.Unlock()
-			btn.Set("disabled", false)
-		} else {
-			sponsorMu.Lock()
-			uiRefreshCB = js.Undefined()
-			sponsorMu.Unlock()
-			btn.Set("disabled", true)
-		}
-		return nil
-	})
-	ui.Set("setButton", _uiSetButtonFn)
-
 	safeSet("__oshUI", ui)
 }
 
@@ -871,8 +767,6 @@ func applyState(state string) {
 	sponsorMu.RLock()
 	dot := statusDotElem
 	lbl := statusLabelElem
-	btn := refreshBtnElem
-	cb := uiRefreshCB
 	sponsorMu.RUnlock()
 
 	if dot.IsUndefined() {
@@ -894,12 +788,6 @@ func applyState(state string) {
 		case "error":
 			lbl.Set("textContent", "error")
 		}
-	}
-
-	// Button enablement is now managed by setButton() from JS.
-	// Only auto-disable when no callback is registered at all.
-	if !btn.IsUndefined() && (cb.IsUndefined() || cb.IsNull()) {
-		btn.Set("disabled", true)
 	}
 }
 

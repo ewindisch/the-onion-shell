@@ -514,10 +514,15 @@
         // Apply user config before dialing
         if (userConfig) {
             const lines = [`rendezvous=${userConfig.rendezvous}`];
+            if (userConfig.rendezvous === 'amp' && userConfig.ampProxy) {
+                lines.push(`ampproxy=${userConfig.ampProxy}`);
+            }
             if (userConfig.rendezvous === 'sqs') {
                 if (userConfig.sqsQueue) lines.push(`sqs=${userConfig.sqsQueue}`);
                 if (userConfig.sqsCreds) lines.push(`sqscreds=${userConfig.sqsCreds}`);
             }
+            // Only send ice= when the user explicitly overrides STUN servers.
+            // When absent, Go uses hardcoded defaults from DefaultConfig().
             if (userConfig.iceAddresses?.length) {
                 lines.push(`ice=${userConfig.iceAddresses.join(',')}`);
             }
@@ -1076,8 +1081,13 @@
             }
         } finally {
             // Clean up SSH cap so the Go-side connection is closed.
+            // Race against a 2s timeout — if the VFS write hangs (Go side
+            // in a bad state after disconnect), don't block the shell.
             if (capNum) {
-                try { await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode('close\n')); } catch (_) {}
+                Promise.race([
+                    wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode('close\n')),
+                    new Promise(r => setTimeout(r, 2000)),
+                ]).catch(() => {});
             }
             setTermHandler(shellInputFn);
         }

@@ -681,6 +681,42 @@ body {
     gap: 0.6rem;
 }
 
+.connconf-amp-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.connconf-amp-warning {
+    font-size: 0.78rem;
+    color: #d4a017;
+    background: rgba(212, 160, 23, 0.08);
+    border: 1px solid rgba(212, 160, 23, 0.25);
+    border-radius: 5px;
+    padding: 0.5rem 0.7rem;
+    line-height: 1.4;
+}
+
+.connconf-custom-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin-top: 0.5rem;
+}
+
+.connconf-checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: #a0aac0;
+    cursor: pointer;
+}
+
+.connconf-checkbox {
+    accent-color: #4fa3e3;
+}
+
 /* ── Actions ─────────────────────────────────────────────────────────── */
 
 .connconf-actions {

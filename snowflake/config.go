@@ -13,22 +13,30 @@ const AmpCacheURL = "https://cdn.ampproject.org/"
 // Config represents Snowflake client configuration
 type Config struct {
 	BrokerURL          string
-	FrontDomains       []string
+	FrontDomains       []string // Always empty in WASM — fetch() forbids custom Host headers, making domain fronting impossible.
 	ICEAddresses       []string
 	KeepLocalAddresses bool
 	Max                int
 	UTLSClientID       string // Leave empty for WASM (browser handles TLS)
 	RendezvousType     string // "direct", "amp", or "sqs"
+	AmpProxyURL        string // CORS proxy URL prefix for AMP rendezvous (required in browser — cdn.ampproject.org blocks cross-origin fetch)
 	SQSQueueURL        string // used when RendezvousType == "sqs"
 	SQSCredsStr        string // base64 AWS credentials, used when RendezvousType == "sqs"
 }
 
 // DefaultConfig returns a default Snowflake configuration for WASM/browser contexts.
-// Uses direct HTTPS rendezvous — AMP cache rendezvous does not work in browser
-// contexts because the AMP CDN sets Access-Control-Allow-Origin to the broker URL
-// rather than the requesting origin, causing a CORS block.
-// For China/GFW where direct HTTPS to the broker is blocked, use RendezvousSQS
-// with a valid SQS queue (write to cap/$id/config before dialing).
+//
+// Uses direct HTTPS rendezvous by default — the only method that works in the
+// browser without additional setup.
+//
+// AMP cache rendezvous requires a user-supplied CORS proxy (AmpProxyURL) because
+// cdn.ampproject.org returns Access-Control-Allow-Origin set to the broker domain,
+// not the requesting origin, causing fetch() to block the response.
+//
+// Domain fronting (FrontDomains) is architecturally impossible in WASM: the
+// fetch() API forbids setting a custom Host header (forbidden header per spec).
+//
+// SQS rendezvous works if the user provides valid queue URL + credentials.
 func DefaultConfig() Config {
 	return Config{
 		BrokerURL:    "https://snowflake-broker.torproject.net/",

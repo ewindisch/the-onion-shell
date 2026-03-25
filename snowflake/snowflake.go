@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall/js"
@@ -156,8 +157,17 @@ func (sf *Resource) dial() error {
 	}
 	switch sf.config.RendezvousType {
 	case RendezvousAMP:
-		clientConfig.AmpCacheURL = AmpCacheURL
+		ampURL := AmpCacheURL
+		if sf.config.AmpProxyURL != "" {
+			proxy := strings.TrimRight(sf.config.AmpProxyURL, "/")
+			ampURL = proxy + "/" + AmpCacheURL
+		}
+		clientConfig.AmpCacheURL = ampURL
 	case RendezvousSQS:
+		// The upstream library treats BrokerURL + SQSQueueURL as a fatal
+		// configuration conflict (log.Fatalln).  Zero it for SQS rendezvous.
+		clientConfig.BrokerURL = ""
+		clientConfig.FrontDomains = nil
 		clientConfig.SQSQueueURL = sf.config.SQSQueueURL
 		clientConfig.SQSCredsStr = sf.config.SQSCredsStr
 	// RendezvousDirect and "": use direct HTTPS (no additional fields needed)
@@ -363,8 +373,16 @@ func applyConfigText(sf *Resource, text string) error {
 	if err != nil {
 		return err
 	}
-	if c.RendezvousType == RendezvousSQS && c.SQSQueueURL == "" {
-		return fmt.Errorf("rendezvous=sqs requires sqs=<queue-url>")
+	if c.RendezvousType == RendezvousAMP && c.AmpProxyURL == "" {
+		return fmt.Errorf("rendezvous=amp requires ampproxy=<url> in browser WASM (cdn.ampproject.org blocks cross-origin fetch)")
+	}
+	if c.RendezvousType == RendezvousSQS {
+		if c.SQSQueueURL == "" {
+			return fmt.Errorf("rendezvous=sqs requires sqs=<queue-url>")
+		}
+		if c.SQSCredsStr == "" {
+			return fmt.Errorf("rendezvous=sqs requires sqscreds=<base64-credentials>")
+		}
 	}
 	sf.mu.Lock()
 	sf.config = c

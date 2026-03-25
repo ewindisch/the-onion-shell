@@ -17,6 +17,9 @@ func renderConfig(c Config) string {
 	}
 	ice := strings.Join(c.ICEAddresses, ",")
 	s := fmt.Sprintf("rendezvous=%s\nice=%s\nmax=%d\n", rt, ice, c.Max)
+	if c.AmpProxyURL != "" {
+		s += "ampproxy=" + c.AmpProxyURL + "\n"
+	}
 	if c.SQSQueueURL != "" {
 		s += "sqs=" + c.SQSQueueURL + "\n"
 	}
@@ -46,6 +49,8 @@ func parseConfigText(text string) (Config, error) {
 			default:
 				return c, fmt.Errorf("unknown rendezvous type: %q", val)
 			}
+		case "ampproxy":
+			c.AmpProxyURL = val
 		case "sqs":
 			c.SQSQueueURL = val
 		case "sqscreds":

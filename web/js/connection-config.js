@@ -1,27 +1,24 @@
 /**
  * connection-config.js — Connection configuration modal for Osh.
  *
- * Presents two deployment profiles plus an optional advanced section.
+ * Two profiles:
+ *   1. Restricted Network (default) — direct HTTPS, works immediately
+ *   2. Custom Connection — reveals rendezvous method, CORS proxy, SQS, STUN overrides
+ *
  * Returns a Promise that resolves with the user's chosen config, or null
  * if the user cancels.
- *
- * Profile cards are the primary UI — they use native <input type="radio"> for
- * reliable exclusive selection.  Opening "Advanced" reveals (and lets the user
- * customise) the settings that the selected profile applies; it does NOT
- * deselect the profile — the profile just becomes the base that was last
- * applied.
  *
  * Usage:
  *   const cfg = await window.showConnectionConfig();
  *   if (!cfg) { /* user cancelled *\/ }
- *   // cfg = { rendezvous, sqsQueue, sqsCreds, iceAddresses, max }
+ *   // cfg = { rendezvous, ampProxy?, sqsQueue?, sqsCreds?, iceAddresses?, max }
  */
 
 (function () {
     'use strict';
 
     const STORAGE_KEY = 'osh-connconf';
-    const STORAGE_VER = 1;
+    const STORAGE_VER = 2; // bumped — profile keys changed
 
     function t(key) {
         return window.i18n ? window.i18n.t(key) : key;
@@ -29,46 +26,35 @@
 
     function el(tag, cls, text) {
         const e = document.createElement(tag);
-        if (cls)        e.className   = cls;
+        if (cls) e.className = cls;
         if (text != null) e.textContent = text;
         return e;
     }
 
-    // ── Default ICE server list ──────────────────────────────────────────────
-
-    const DEFAULT_ICE = [
-        'stun:stun.l.google.com:19302',
-        'stun:stun.voip.blackberry.com:3478',
-        'stun:stun.altar.com.pl:3478',
-        'stun:stun.antisip.com:3478',
-        'stun:stun.bluesip.net:3478',
-        'stun:stun.cloudflare.com:443',
-    ];
-
     // ── Profile definitions ──────────────────────────────────────────────────
 
-    const PROFILES = {
-        censored: {
-            labelKey:   'connconf.profile_censored_name',
-            noteKey:    'connconf.profile_censored_note',
-            icon:       '🔒',
-            rendezvous: 'amp',
-            max:        2,
-        },
-        restricted: {
+    const PROFILES = [
+        {
+            key:        'restricted',
             labelKey:   'connconf.profile_restricted_name',
             noteKey:    'connconf.profile_restricted_note',
             icon:       '🏫',
             rendezvous: 'direct',
             max:        1,
         },
-    };
-
-    // ── Rendezvous option metadata ───────────────────────────────────────────
+        {
+            key:        'custom',
+            labelKey:   'connconf.profile_custom_name',
+            noteKey:    'connconf.profile_custom_note',
+            icon:       '⚙',
+            rendezvous: 'direct',
+            max:        2,
+        },
+    ];
 
     const RENDEZVOUS_OPTS = [
-        { value: 'amp',    labelKey: 'connconf.rdv_amp',    noteKey: 'connconf.rdv_amp_note'    },
         { value: 'direct', labelKey: 'connconf.rdv_direct', noteKey: 'connconf.rdv_direct_note' },
+        { value: 'amp',    labelKey: 'connconf.rdv_amp',    noteKey: 'connconf.rdv_amp_note'    },
         { value: 'sqs',    labelKey: 'connconf.rdv_sqs',    noteKey: 'connconf.rdv_sqs_note'    },
     ];
 
@@ -92,29 +78,31 @@
 
     class ConnectionConfigModal {
         constructor() {
-            this._backdrop    = null;
-            this._resolve     = null;
-            this._radioEls    = {};  // profile key → <input type="radio">
-            this._cardEls     = {};  // profile key → { card, name, note }
-            this._rdvSel      = null;
-            this._rdvNote     = null;
-            this._sqsWrap     = null;
+            this._backdrop      = null;
+            this._resolve       = null;
+            this._radioEls      = {};
+            this._cardEls       = {};
+            this._customWrap    = null; // container for custom fields
+            this._rdvSel        = null;
+            this._rdvNote       = null;
+            this._ampProxyWrap  = null;
+            this._ampProxyInput = null;
+            this._ampWarning    = null;
+            this._sqsWrap       = null;
             this._sqsQueueInput = null;
             this._sqsCredsInput = null;
-            this._iceTA       = null;
-            this._onLocale    = null;
+            this._stunCheckbox  = null;
+            this._stunTA        = null;
+            this._onLocale      = null;
         }
 
-        /** Returns Promise<config|null>. */
         show() {
             const pref = loadPreference();
-            const defaultProfile = (pref?.profile && PROFILES[pref.profile])
-                ? pref.profile
-                : 'censored';
+            const defaultProfile = pref?.profile || 'restricted';
 
             return new Promise((resolve) => {
                 this._resolve = resolve;
-                this._build(defaultProfile);
+                this._build(defaultProfile, pref);
                 document.body.appendChild(this._backdrop);
                 this._trapFocus();
                 window.addEventListener('i18n-locale-changed',
@@ -122,9 +110,7 @@
             });
         }
 
-        // ── Build DOM ────────────────────────────────────────────────────────
-
-        _build(selectedProfile) {
+        _build(selectedProfile, pref) {
             this._backdrop = el('div', 'connconf-backdrop');
             this._backdrop.setAttribute('role', 'dialog');
             this._backdrop.setAttribute('aria-modal', 'true');
@@ -137,9 +123,7 @@
             header.appendChild(el('div', 'connconf-logo', '🧅 The Onion Shell'));
             header.appendChild(el('div', 'connconf-title', t('connconf.title')));
 
-            // ── Profile cards (native radio group) ───────────────────────────
-            // Using a hidden <input type="radio"> inside each card gives the
-            // browser's native exclusive-selection guarantee at zero cost.
+            // ── Profile cards ─────────────────────────────────────────────────
             const fieldset = document.createElement('fieldset');
             fieldset.className = 'connconf-profiles';
             const legend = document.createElement('legend');
@@ -147,18 +131,18 @@
             legend.textContent = t('connconf.title');
             fieldset.appendChild(legend);
 
-            for (const [key, prof] of Object.entries(PROFILES)) {
+            for (const prof of PROFILES) {
                 const label = document.createElement('label');
                 label.className = 'connconf-card' +
-                    (key === selectedProfile ? ' connconf-card--selected' : '');
-                label.htmlFor = `connconf-radio-${key}`;
+                    (prof.key === selectedProfile ? ' connconf-card--selected' : '');
+                label.htmlFor = `connconf-radio-${prof.key}`;
 
                 const radio = document.createElement('input');
-                radio.type    = 'radio';
-                radio.name    = 'connconf-profile';
-                radio.id      = `connconf-radio-${key}`;
-                radio.value   = key;
-                radio.checked = key === selectedProfile;
+                radio.type      = 'radio';
+                radio.name      = 'connconf-profile';
+                radio.id        = `connconf-radio-${prof.key}`;
+                radio.value     = prof.key;
+                radio.checked   = prof.key === selectedProfile;
                 radio.className = 'connconf-card-radio';
 
                 const icon = el('div', 'connconf-card-icon', prof.icon);
@@ -173,33 +157,23 @@
 
                 radio.addEventListener('change', () => {
                     if (!radio.checked) return;
-                    // Update card highlight
                     for (const [k, { card }] of Object.entries(this._cardEls)) {
-                        card.classList.toggle('connconf-card--selected', k === key);
+                        card.classList.toggle('connconf-card--selected', k === prof.key);
                     }
-                    // Sync the advanced section to this profile's defaults
-                    this._applyProfileToAdvanced(key);
+                    this._toggleCustomFields(prof.key === 'custom');
                 });
 
-                this._radioEls[key] = radio;
-                this._cardEls[key]  = { card: label, name, note };
+                this._radioEls[prof.key] = radio;
+                this._cardEls[prof.key] = { card: label, name, note };
             }
 
-            // Initial sync of advanced section to the default profile
-            // (done after the select/fields are built below)
-
-            // ── Advanced section ──────────────────────────────────────────────
-            const details = document.createElement('details');
-            details.className = 'connconf-advanced';
-            const summary = document.createElement('summary');
-            summary.className = 'connconf-advanced-summary';
-            summary.textContent = t('connconf.advanced');
-            details.appendChild(summary);
-
-            const advBody = el('div', 'connconf-adv-body');
+            // ── Custom connection fields ──────────────────────────────────────
+            const customWrap = el('div', 'connconf-custom-wrap');
+            customWrap.style.display = selectedProfile === 'custom' ? '' : 'none';
+            this._customWrap = customWrap;
 
             // Rendezvous selector
-            const rdvWrap  = el('div', 'connconf-field-wrap');
+            const rdvWrap = el('div', 'connconf-field-wrap');
             const rdvLabel = el('label', 'connconf-label', t('connconf.rendezvous_label'));
             rdvLabel.setAttribute('for', 'connconf-rdv-select');
             const rdvSel = document.createElement('select');
@@ -213,15 +187,34 @@
             }
             rdvWrap.appendChild(rdvLabel);
             rdvWrap.appendChild(rdvSel);
+            this._rdvSel = rdvSel;
 
-            // Rendezvous note (changes with selection)
             const rdvNote = el('div', 'connconf-rdv-note');
+            this._rdvNote = rdvNote;
 
-            // SQS fields — hidden unless rendezvous=sqs
+            // AMP proxy fields
+            const ampProxyWrap = el('div', 'connconf-amp-wrap');
+            ampProxyWrap.style.display = 'none';
+            const ampLabel = el('label', 'connconf-label', t('connconf.ampproxy_label'));
+            ampLabel.setAttribute('for', 'connconf-ampproxy');
+            const ampInput = document.createElement('input');
+            ampInput.id = 'connconf-ampproxy';
+            ampInput.className = 'connconf-input';
+            ampInput.type = 'url';
+            ampInput.placeholder = t('connconf.ampproxy_placeholder') || 'https://your-proxy.example.com/';
+            const ampWarning = el('div', 'connconf-amp-warning', t('connconf.ampproxy_warning'));
+            ampProxyWrap.appendChild(ampLabel);
+            ampProxyWrap.appendChild(ampInput);
+            ampProxyWrap.appendChild(ampWarning);
+            this._ampProxyWrap = ampProxyWrap;
+            this._ampProxyInput = ampInput;
+            this._ampWarning = ampWarning;
+
+            // SQS fields
             const sqsWrap = el('div', 'connconf-sqs-wrap');
             sqsWrap.style.display = 'none';
 
-            const sqsQueueWrap  = el('div', 'connconf-field-wrap');
+            const sqsQueueWrap = el('div', 'connconf-field-wrap');
             const sqsQueueLabel = el('label', 'connconf-label', t('connconf.sqs_queue_label'));
             sqsQueueLabel.setAttribute('for', 'connconf-sqs-queue');
             const sqsQueueInput = document.createElement('input');
@@ -232,7 +225,7 @@
             sqsQueueWrap.appendChild(sqsQueueLabel);
             sqsQueueWrap.appendChild(sqsQueueInput);
 
-            const sqsCredsWrap  = el('div', 'connconf-field-wrap');
+            const sqsCredsWrap = el('div', 'connconf-field-wrap');
             const sqsCredsLabel = el('label', 'connconf-label', t('connconf.sqs_creds_label'));
             sqsCredsLabel.setAttribute('for', 'connconf-sqs-creds');
             const sqsCredsInput = document.createElement('input');
@@ -244,48 +237,75 @@
             sqsCredsWrap.appendChild(sqsCredsInput);
             sqsWrap.appendChild(sqsQueueWrap);
             sqsWrap.appendChild(sqsCredsWrap);
-
-            // ICE addresses textarea
-            const iceWrap  = el('div', 'connconf-field-wrap');
-            const iceLabel = el('label', 'connconf-label', t('connconf.ice_label'));
-            iceLabel.setAttribute('for', 'connconf-ice');
-            const iceTA = document.createElement('textarea');
-            iceTA.id = 'connconf-ice';
-            iceTA.className = 'connconf-textarea';
-            iceTA.rows = 4;
-            iceTA.placeholder = 'stun:stun.l.google.com:19302';
-            iceWrap.appendChild(iceLabel);
-            iceWrap.appendChild(iceTA);
-
-            advBody.appendChild(rdvWrap);
-            advBody.appendChild(rdvNote);
-            advBody.appendChild(sqsWrap);
-            advBody.appendChild(iceWrap);
-            details.appendChild(advBody);
-
-            // Store refs before wiring events
-            this._rdvSel       = rdvSel;
-            this._rdvNote      = rdvNote;
-            this._sqsWrap      = sqsWrap;
+            this._sqsWrap = sqsWrap;
             this._sqsQueueInput = sqsQueueInput;
             this._sqsCredsInput = sqsCredsInput;
-            this._iceTA        = iceTA;
 
-            // Wire rendezvous change — updates note + SQS visibility only.
-            // Does NOT touch the profile cards; the card reflects the last
-            // preset applied.  If the user customises rendezvous independently,
-            // that's fine — the card just shows what they started from.
-            rdvSel.addEventListener('change', () => {
-                this._updateRdvNote(rdvSel.value);
-                sqsWrap.style.display = rdvSel.value === 'sqs' ? '' : 'none';
+            // STUN override
+            const stunWrap = el('div', 'connconf-field-wrap');
+            const stunCheckLabel = document.createElement('label');
+            stunCheckLabel.className = 'connconf-checkbox-label';
+            const stunCheckbox = document.createElement('input');
+            stunCheckbox.type = 'checkbox';
+            stunCheckbox.id = 'connconf-stun-override';
+            stunCheckbox.className = 'connconf-checkbox';
+            const stunCheckText = document.createTextNode(' ' + t('connconf.stun_override_label'));
+            stunCheckLabel.appendChild(stunCheckbox);
+            stunCheckLabel.appendChild(stunCheckText);
+
+            const stunTA = document.createElement('textarea');
+            stunTA.id = 'connconf-stun';
+            stunTA.className = 'connconf-textarea';
+            stunTA.rows = 3;
+            stunTA.placeholder = t('connconf.stun_override_placeholder') || 'One server per line';
+            stunTA.disabled = true;
+
+            stunCheckbox.addEventListener('change', () => {
+                stunTA.disabled = !stunCheckbox.checked;
+                if (!stunCheckbox.checked) stunTA.value = '';
             });
 
-            // Apply the default profile to the advanced section
-            this._applyProfileToAdvanced(selectedProfile);
+            stunWrap.appendChild(stunCheckLabel);
+            stunWrap.appendChild(stunTA);
+            this._stunCheckbox = stunCheckbox;
+            this._stunTA = stunTA;
+
+            // Wire rendezvous change
+            rdvSel.addEventListener('change', () => {
+                const v = rdvSel.value;
+                this._updateRdvNote(v);
+                ampProxyWrap.style.display = v === 'amp' ? '' : 'none';
+                sqsWrap.style.display = v === 'sqs' ? '' : 'none';
+            });
+
+            // Assemble custom fields
+            customWrap.appendChild(rdvWrap);
+            customWrap.appendChild(rdvNote);
+            customWrap.appendChild(ampProxyWrap);
+            customWrap.appendChild(sqsWrap);
+            customWrap.appendChild(stunWrap);
+
+            // Restore saved custom values
+            if (pref) {
+                if (pref.rendezvous) rdvSel.value = pref.rendezvous;
+                if (pref.ampProxy) ampInput.value = pref.ampProxy;
+                if (pref.sqsQueue) sqsQueueInput.value = pref.sqsQueue;
+                if (pref.sqsCreds) sqsCredsInput.value = pref.sqsCreds;
+                if (pref.stunOverride) {
+                    stunCheckbox.checked = true;
+                    stunTA.disabled = false;
+                    stunTA.value = pref.stunServers || '';
+                }
+            }
+
+            // Show correct conditional fields for initial state
+            this._updateRdvNote(rdvSel.value);
+            ampProxyWrap.style.display = rdvSel.value === 'amp' ? '' : 'none';
+            sqsWrap.style.display = rdvSel.value === 'sqs' ? '' : 'none';
 
             // ── Actions ───────────────────────────────────────────────────────
-            const actions    = el('div', 'connconf-actions');
-            const cancelBtn  = el('button', 'connconf-btn connconf-btn-cancel', t('connconf.cancel'));
+            const actions = el('div', 'connconf-actions');
+            const cancelBtn = el('button', 'connconf-btn connconf-btn-cancel', t('connconf.cancel'));
             const connectBtn = el('button', 'connconf-btn connconf-btn-connect', t('connconf.connect'));
 
             cancelBtn.addEventListener('click', () => this._finish(null));
@@ -296,65 +316,100 @@
 
             modal.appendChild(header);
             modal.appendChild(fieldset);
-            modal.appendChild(details);
+            modal.appendChild(customWrap);
             modal.appendChild(actions);
             this._backdrop.appendChild(modal);
         }
 
-        // ── Apply a profile's defaults to the Advanced section ───────────────
-        // Called when a profile card is selected.  The advanced fields are
-        // always the source of truth for what gets sent to Go; the profile
-        // cards just populate sensible defaults.
-        _applyProfileToAdvanced(profileKey) {
-            const prof = PROFILES[profileKey];
-            if (!prof || !this._rdvSel) return;
-            this._rdvSel.value = prof.rendezvous;
-            this._updateRdvNote(prof.rendezvous);
-            this._sqsWrap.style.display = prof.rendezvous === 'sqs' ? '' : 'none';
-            if (this._iceTA && !this._iceTA.value) {
-                this._iceTA.value = DEFAULT_ICE.join('\n');
-            }
+        _toggleCustomFields(show) {
+            if (this._customWrap) this._customWrap.style.display = show ? '' : 'none';
         }
 
-        // ── Update the rendezvous help note ──────────────────────────────────
         _updateRdvNote(rdv) {
             if (!this._rdvNote) return;
             const opt = RENDEZVOUS_OPTS.find(o => o.value === rdv);
             this._rdvNote.textContent = opt ? t(opt.noteKey) : '';
         }
 
-        // ── Connect button handler ────────────────────────────────────────────
         _onConnect() {
-            // Determine the selected profile from the radio group
             const selectedProfile = Object.entries(this._radioEls)
-                .find(([, r]) => r.checked)?.[0] ?? 'censored';
+                .find(([, r]) => r.checked)?.[0] ?? 'restricted';
 
-            const iceLines = (this._iceTA.value.trim() || DEFAULT_ICE.join('\n'))
-                .split(/[\n,]+/)
-                .map(s => s.trim())
-                .filter(Boolean);
-
-            const rdv = this._rdvSel.value;
-
-            if (rdv === 'sqs' && !this._sqsQueueInput.value.trim()) {
-                this._sqsQueueInput.focus();
-                this._sqsQueueInput.style.borderColor = '#e74c3c';
+            // For "restricted" profile, just use direct with defaults
+            if (selectedProfile === 'restricted') {
+                const cfg = { rendezvous: 'direct', max: 1 };
+                savePreference({ profile: 'restricted', rendezvous: 'direct' });
+                this._finish(cfg);
                 return;
             }
 
+            // Custom profile — validate and collect fields
+            const rdv = this._rdvSel.value;
+
+            // AMP validation
+            if (rdv === 'amp') {
+                const proxy = this._ampProxyInput.value.trim();
+                if (!proxy) {
+                    this._ampProxyInput.focus();
+                    this._ampProxyInput.style.borderColor = '#e74c3c';
+                    return;
+                }
+            }
+
+            // SQS validation
+            if (rdv === 'sqs') {
+                if (!this._sqsQueueInput.value.trim()) {
+                    this._sqsQueueInput.focus();
+                    this._sqsQueueInput.style.borderColor = '#e74c3c';
+                    return;
+                }
+                if (!this._sqsCredsInput.value.trim()) {
+                    this._sqsCredsInput.focus();
+                    this._sqsCredsInput.style.borderColor = '#e74c3c';
+                    return;
+                }
+            }
+
+            // STUN validation
+            if (this._stunCheckbox.checked && !this._stunTA.value.trim()) {
+                this._stunTA.focus();
+                this._stunTA.style.borderColor = '#e74c3c';
+                return;
+            }
+
+            // Build config
             const cfg = {
-                rendezvous:   rdv,
-                sqsQueue:     this._sqsQueueInput.value.trim(),
-                sqsCreds:     this._sqsCredsInput.value.trim(),
-                iceAddresses: iceLines,
-                max:          PROFILES[selectedProfile]?.max ?? 2,
+                rendezvous: rdv,
+                max: 2,
             };
 
-            savePreference({ profile: selectedProfile, rendezvous: rdv });
+            if (rdv === 'amp') {
+                cfg.ampProxy = this._ampProxyInput.value.trim();
+            }
+            if (rdv === 'sqs') {
+                cfg.sqsQueue = this._sqsQueueInput.value.trim();
+                cfg.sqsCreds = this._sqsCredsInput.value.trim();
+            }
+            if (this._stunCheckbox.checked) {
+                cfg.iceAddresses = this._stunTA.value.trim()
+                    .split(/\n+/)
+                    .map(s => s.trim())
+                    .filter(Boolean);
+            }
+
+            savePreference({
+                profile: 'custom',
+                rendezvous: rdv,
+                ampProxy: cfg.ampProxy || '',
+                sqsQueue: cfg.sqsQueue || '',
+                sqsCreds: cfg.sqsCreds || '',
+                stunOverride: this._stunCheckbox.checked,
+                stunServers: this._stunTA.value,
+            });
+
             this._finish(cfg);
         }
 
-        // ── Finish (resolve the promise and fade out) ─────────────────────────
         _finish(result) {
             if (this._onLocale) {
                 window.removeEventListener('i18n-locale-changed', this._onLocale);
@@ -374,10 +429,9 @@
             setTimeout(cleanup, 350);
         }
 
-        // ── Re-label after locale change ──────────────────────────────────────
         _relabel() {
-            for (const [key, prof] of Object.entries(PROFILES)) {
-                const els = this._cardEls[key];
+            for (const prof of PROFILES) {
+                const els = this._cardEls[prof.key];
                 if (els) {
                     els.name.textContent = t(prof.labelKey);
                     els.note.textContent = t(prof.noteKey);
@@ -386,14 +440,13 @@
             this._updateRdvNote(this._rdvSel?.value);
         }
 
-        // ── Focus trap ────────────────────────────────────────────────────────
         _trapFocus() {
             this._backdrop.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape') { this._finish(null); return; }
                 if (e.key !== 'Tab') return;
                 const focusable = Array.from(
                     this._backdrop.querySelectorAll(
-                        'button:not([disabled]), select, input, textarea, [tabindex="0"]'
+                        'button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex="0"]'
                     )
                 ).filter(el => el.offsetParent !== null);
                 if (!focusable.length) return;
@@ -401,10 +454,9 @@
                 if (e.shiftKey) {
                     if (document.activeElement === first) { e.preventDefault(); last.focus(); }
                 } else {
-                    if (document.activeElement === last)  { e.preventDefault(); first.focus(); }
+                    if (document.activeElement === last) { e.preventDefault(); first.focus(); }
                 }
             });
-            // Focus the first profile radio on open
             requestAnimationFrame(() => {
                 const firstRadio = this._backdrop.querySelector('input[type="radio"]');
                 firstRadio?.focus();
@@ -412,12 +464,6 @@
         }
     }
 
-    // ── Public API ───────────────────────────────────────────────────────────
-
-    /**
-     * Show the connection config modal.
-     * @returns {Promise<object|null>}
-     */
     window.showConnectionConfig = function () {
         return new ConnectionConfigModal().show();
     };

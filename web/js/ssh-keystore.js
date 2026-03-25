@@ -24,6 +24,22 @@
     class SshKeystore {
         constructor() {
             this._db = null;
+            this._available = null; // cached availability probe
+        }
+
+        /**
+         * Check whether IndexedDB is usable. Result is cached after first probe.
+         * Returns false on private/restricted contexts that block IDB.
+         */
+        async available() {
+            if (this._available !== null) return this._available;
+            try {
+                await this._open();
+                this._available = true;
+            } catch (_) {
+                this._available = false;
+            }
+            return this._available;
         }
 
         /** Open (or create) the IndexedDB database. */
@@ -120,8 +136,78 @@
         }
 
         /**
+         * Save a hardware (WebAuthn) key to IndexedDB.
+         * Encrypts the credentialId; stores publicKeySSH in cleartext (public info).
+         * @param {string} id - Key ID
+         * @param {string} label - User-chosen label/comment
+         * @param {string} passphrase - Encryption passphrase
+         * @param {Uint8Array} credentialIdBytes - WebAuthn credential ID
+         * @param {string} publicKeySSH - authorized_keys format public key
+         */
+        async saveHardware(id, label, passphrase, credentialIdBytes, publicKeySSH) {
+            const salt = crypto.getRandomValues(new Uint8Array(32));
+            const iv   = crypto.getRandomValues(new Uint8Array(12));
+            const key  = await this._deriveKey(passphrase, salt);
+            const encrypted = await crypto.subtle.encrypt(
+                { name: 'AES-GCM', iv },
+                key,
+                credentialIdBytes
+            );
+
+            const db = await this._open();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                tx.objectStore(STORE_NAME).put({
+                    id,
+                    label: label || '',
+                    hardware: true,
+                    encrypted,
+                    publicKeySSH,
+                    salt,
+                    iv,
+                    createdAt: new Date().toISOString(),
+                });
+                tx.oncomplete = resolve;
+                tx.onerror    = () => reject(tx.error);
+            });
+        }
+
+        /**
+         * Load and decrypt a hardware key's credentialId from IndexedDB.
+         * @param {string} id - Key ID
+         * @param {string} passphrase - Decryption passphrase
+         * @returns {Promise<{credentialId: Uint8Array, publicKeySSH: string}>}
+         */
+        async loadHardware(id, passphrase) {
+            const db = await this._open();
+            const record = await new Promise((resolve, reject) => {
+                const tx = db.transaction(STORE_NAME, 'readonly');
+                const req = tx.objectStore(STORE_NAME).get(id);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror   = () => reject(req.error);
+            });
+            if (!record) throw new Error(`Key ${id} not found in keystore`);
+            if (!record.hardware) throw new Error(`Key ${id} is not a hardware key`);
+
+            const key = await this._deriveKey(passphrase, record.salt);
+            try {
+                const decrypted = await crypto.subtle.decrypt(
+                    { name: 'AES-GCM', iv: record.iv },
+                    key,
+                    record.encrypted
+                );
+                return {
+                    credentialId: new Uint8Array(decrypted),
+                    publicKeySSH: record.publicKeySSH,
+                };
+            } catch (_) {
+                throw new Error('Wrong passphrase');
+            }
+        }
+
+        /**
          * List all stored key metadata (no decryption).
-         * @returns {Promise<Array<{id, label, createdAt}>>}
+         * @returns {Promise<Array<{id, label, hardware, publicKeySSH, createdAt}>>}
          */
         async list() {
             const db = await this._open();
@@ -132,6 +218,8 @@
                     resolve((req.result || []).map(r => ({
                         id: r.id,
                         label: r.label,
+                        hardware: !!r.hardware,
+                        publicKeySSH: r.publicKeySSH || '',
                         createdAt: r.createdAt,
                     })));
                 };

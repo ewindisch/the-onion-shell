@@ -571,6 +571,209 @@
         termWriteln(`\x1b[1;32m${t('boot.tor_connected')}\x1b[0m`);
     }
 
+    // ── WebAuthn / FIDO2 bridge ─────────────────────────────────────────────
+    // PRF-derived ed25519 keys: the hardware key produces a deterministic
+    // secret via the PRF extension.  That secret is used as an ed25519 seed,
+    // so the SSH public key is standard ssh-ed25519.  The derived private key
+    // exists only transiently in JS memory during Sign().
+
+    // Fixed, deterministic salt — same credential always derives the same keypair.
+    const _webauthnSaltInput = new TextEncoder().encode('osh-ssh-ed25519-v1');
+    let _webauthnSalt = null; // lazy-init SHA-256 of saltInput
+
+    async function _getWebAuthnSalt() {
+        if (!_webauthnSalt) {
+            _webauthnSalt = new Uint8Array(
+                await crypto.subtle.digest('SHA-256', _webauthnSaltInput)
+            );
+        }
+        return _webauthnSalt;
+    }
+
+    // PKCS8 DER prefix for Ed25519 private key (seed).
+    const _ed25519Pkcs8Prefix = new Uint8Array([
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05,
+        0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ]);
+
+    /** Wrap a 32-byte ed25519 seed in PKCS8 DER for Web Crypto import. */
+    function _ed25519SeedToPkcs8(seed) {
+        const der = new Uint8Array(_ed25519Pkcs8Prefix.length + 32);
+        der.set(_ed25519Pkcs8Prefix);
+        der.set(seed, _ed25519Pkcs8Prefix.length);
+        return der;
+    }
+
+    /** Decode base64url string to Uint8Array. */
+    function _base64urlDecode(s) {
+        const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+    }
+
+    /**
+     * Create a WebAuthn credential with PRF extension and derive an ed25519 keypair.
+     * Returns { credentialId: Uint8Array, publicKey: Uint8Array(32) }.
+     */
+    window.__webauthnCreate = async function () {
+        if (!navigator.credentials) {
+            throw new Error('WebAuthn API not available (requires HTTPS)');
+        }
+
+        const salt = await _getWebAuthnSalt();
+
+        const credential = await navigator.credentials.create({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                rp: { name: 'Osh Shell', id: location.hostname },
+                user: {
+                    id: crypto.getRandomValues(new Uint8Array(16)),
+                    name: 'osh-ssh-key',
+                    displayName: 'Osh SSH Key',
+                },
+                pubKeyCredParams: [
+                    { type: 'public-key', alg: -8 },   // EdDSA
+                    { type: 'public-key', alg: -7 },   // ES256 (common fallback)
+                    { type: 'public-key', alg: -257 },  // RS256
+                ],
+                authenticatorSelection: {
+                    userVerification: 'discouraged',
+                    residentKey: 'discouraged',
+                },
+                extensions: { prf: { eval: { first: salt.buffer } } },
+                timeout: 60000,
+            },
+        });
+
+        const prfResult = credential.getClientExtensionResults().prf;
+        if (!prfResult || !prfResult.enabled) {
+            throw new Error(
+                "Your browser or security key doesn't support the PRF extension. " +
+                'Hardware keys require Chrome 116+, Edge 116+, or Safari 18+. ' +
+                'Firefox is not supported.'
+            );
+        }
+
+        // Some browsers return PRF results inline with create(); others require
+        // a separate get() assertion.  Use ArrayBuffer for the salt — some
+        // implementations reject Uint8Array despite the spec allowing BufferSource.
+        const saltBuf = salt.buffer;
+        let prfOutput;
+        if (prfResult.results && prfResult.results.first) {
+            prfOutput = new Uint8Array(prfResult.results.first);
+        } else {
+            // PRF enabled but no results in create — second touch required.
+            const assertion = await navigator.credentials.get({
+                publicKey: {
+                    challenge: crypto.getRandomValues(new Uint8Array(32)),
+                    allowCredentials: [{
+                        type: 'public-key',
+                        id: credential.rawId,
+                        transports: ['usb', 'ble', 'nfc', 'internal'],
+                    }],
+                    extensions: { prf: { eval: { first: saltBuf } } },
+                    userVerification: 'discouraged',
+                    timeout: 60000,
+                },
+            });
+            const assertPrf = assertion.getClientExtensionResults().prf;
+            if (!assertPrf?.results?.first) {
+                throw new Error(
+                    'PRF extension enabled but did not return a result. ' +
+                    'Your security key may not fully support PRF. Try again — ' +
+                    'some keys need a second attempt after initial credential creation.'
+                );
+            }
+            prfOutput = new Uint8Array(assertPrf.results.first);
+        }
+
+        // Derive ed25519 keypair from PRF output (used as seed).
+        const pkcs8 = _ed25519SeedToPkcs8(prfOutput);
+        let privKey;
+        try {
+            privKey = await crypto.subtle.importKey(
+                'pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']
+            );
+        } catch (_) {
+            prfOutput.fill(0);
+            pkcs8.fill(0);
+            throw new Error(
+                'Ed25519 not supported by your browser. ' +
+                'Hardware keys require Chrome 113+, Edge 113+, or Safari 17+.'
+            );
+        }
+
+        // Extract 32-byte public key from JWK export.
+        const jwk = await crypto.subtle.exportKey('jwk', privKey);
+        const publicKey = _base64urlDecode(jwk.x);
+
+        // Zero sensitive material.
+        prfOutput.fill(0);
+        pkcs8.fill(0);
+
+        return {
+            credentialId: new Uint8Array(credential.rawId),
+            publicKey: publicKey,
+        };
+    };
+
+    /**
+     * Sign arbitrary data using a WebAuthn PRF-derived ed25519 key.
+     * Called from Go's WebAuthnSigner.Sign() during SSH auth.
+     * @param {string} credentialIdB64 - Base64-encoded credential ID
+     * @param {Uint8Array} challengeBytes - Data to sign (SSH challenge)
+     * @returns {Uint8Array} 64-byte ed25519 signature
+     */
+    window.__webauthnSign = async function (credentialIdB64, challengeBytes) {
+        const credentialId = Uint8Array.from(atob(credentialIdB64), c => c.charCodeAt(0));
+        const salt = await _getWebAuthnSalt();
+
+        const assertion = await navigator.credentials.get({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                allowCredentials: [{
+                    type: 'public-key',
+                    id: credentialId.buffer,
+                    transports: ['usb', 'ble', 'nfc', 'internal'],
+                }],
+                extensions: { prf: { eval: { first: salt.buffer } } },
+                userVerification: 'discouraged',
+                timeout: 60000,
+            },
+        });
+
+        const prfResult = assertion.getClientExtensionResults().prf;
+        if (!prfResult?.results?.first) {
+            throw new Error('PRF extension did not return a result');
+        }
+
+        const prfOutput = new Uint8Array(prfResult.results.first);
+        const pkcs8 = _ed25519SeedToPkcs8(prfOutput);
+
+        let privKey;
+        try {
+            privKey = await crypto.subtle.importKey(
+                'pkcs8', pkcs8, { name: 'Ed25519' }, false, ['sign']
+            );
+        } catch (_) {
+            prfOutput.fill(0);
+            pkcs8.fill(0);
+            throw new Error('Ed25519 not supported by your browser');
+        }
+
+        const signature = await crypto.subtle.sign(
+            { name: 'Ed25519' }, privKey, challengeBytes
+        );
+
+        // Zero sensitive material.
+        prfOutput.fill(0);
+        pkcs8.fill(0);
+
+        return new Uint8Array(signature);
+    };
+
     // ── SSH key management helpers ──────────────────────────────────────────
 
     // Tracks ephemeral key IDs (session-only, not in IndexedDB).
@@ -656,10 +859,15 @@
                 if (!line.trim()) continue;
                 const sp = line.indexOf(' ');
                 const id = sp > 0 ? line.slice(0, sp) : line;
-                const rest = sp > 0 ? line.slice(sp + 1) : '';
+                let rest = sp > 0 ? line.slice(sp + 1) : '';
+                let hwTag = '';
+                if (rest.startsWith('[hardware] ')) {
+                    hwTag = '\x1b[0;35m[hardware]\x1b[0m ';
+                    rest = rest.slice('[hardware] '.length);
+                }
                 const tag = persistentIDs.has(id) ? '\x1b[0;36m[saved]\x1b[0m'
                           : '\x1b[0;33m[ephemeral]\x1b[0m';
-                termWriteln(`  \x1b[1;32m${id}\x1b[0m ${tag} ${rest}`);
+                termWriteln(`  \x1b[1;32m${id}\x1b[0m ${hwTag}${tag} ${rest}`);
             }
         }
 
@@ -670,7 +878,8 @@
             termWriteln('\x1b[1mSaved keys (not loaded):\x1b[0m');
             for (const k of unloaded) {
                 const label = k.label ? ` "${k.label}"` : '';
-                termWriteln(`  \x1b[2m${k.id}\x1b[0m \x1b[0;36m[saved]\x1b[0m${label}`);
+                const hwTag = k.hardware ? ' \x1b[0;35m[hardware]\x1b[0m' : '';
+                termWriteln(`  \x1b[2m${k.id}\x1b[0m \x1b[0;36m[saved]\x1b[0m${hwTag}${label}`);
             }
         }
     }
@@ -681,12 +890,19 @@
 
         let comment = '';
         let save = false;
+        let keyType = 'ed25519';
         for (let i = 0; i < args.length; i++) {
             if (args[i] === '-C' && i + 1 < args.length) comment = args[++i];
             else if (args[i] === '-s') save = true;
+            else if (args[i] === '-t' && i + 1 < args.length) keyType = args[++i];
         }
 
-        // Generate key via VFS
+        if (keyType === 'sk') {
+            await _handleSSHKeygenHardware(wfs, comment, save);
+            return;
+        }
+
+        // Generate software key via VFS
         const capNum = (await wfs.readText('cap/new/keymgr')).trim();
         const genCmd = comment ? `generate ${comment}\n` : 'generate\n';
         await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode(genCmd));
@@ -703,8 +919,11 @@
         termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
 
         if (save) {
-            if (!window.SshKeystore) {
-                termWriteln('\x1b[1;31mKeystore not available\x1b[0m');
+            if (!window.SshKeystore || !(await window.SshKeystore.available())) {
+                termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
+                termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+                _ephemeralKeyIDs.add(keyID);
+                termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
                 return;
             }
             const pass = await readPassphrase('Passphrase (encrypt key): ');
@@ -713,7 +932,7 @@
             const pass2 = await readPassphrase('Confirm passphrase: ');
             if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
 
-            // Read the one-shot PEM from the cap
+            // Read the PEM from the cap
             const pemText = await wfs.readText(`cap/${capNum}/pubkey_pem`);
             if (pemText.startsWith('error:')) {
                 termWriteln(`\x1b[1;31m${pemText.trim()}\x1b[0m`);
@@ -728,6 +947,62 @@
         }
 
         termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
+    }
+
+    /** Hardware security key generation (-t sk). */
+    async function _handleSSHKeygenHardware(wfs, comment, save) {
+        termWriteln(t('webauthn.touch_create'));
+
+        try {
+            // generate-webauthn triggers Go → JS → WebAuthn flow
+            const capNum = (await wfs.readText('cap/new/keymgr')).trim();
+            const genCmd = comment ? `generate-webauthn ${comment}\n` : 'generate-webauthn\n';
+            await wfs.writeFile(`cap/${capNum}/ctl`, new TextEncoder().encode(genCmd));
+
+            const keyID = (await wfs.readText(`cap/${capNum}/id`)).trim();
+            const pubkey = (await wfs.readText(`cap/${capNum}/pubkey`)).trim();
+
+            if (pubkey.startsWith('error:')) {
+                termWriteln(`\x1b[1;31m${pubkey}\x1b[0m`);
+                return;
+            }
+
+            termWriteln(`\x1b[1;32m${t('webauthn.key_generated')}\x1b[0m ${keyID}`);
+            termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
+
+            if (save) {
+                if (!window.SshKeystore || !(await window.SshKeystore.available())) {
+                    termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
+                    termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+                    _ephemeralKeyIDs.add(keyID);
+                    termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
+                    return;
+                }
+                const pass = await readPassphrase('Passphrase (encrypt credential): ');
+                if (pass === null) { termWriteln('Cancelled.'); return; }
+                if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
+                const pass2 = await readPassphrase('Confirm passphrase: ');
+                if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
+
+                // Read credential ID from cap
+                const credB64 = (await wfs.readText(`cap/${capNum}/credential_id`)).trim();
+                if (credB64.startsWith('error:')) {
+                    termWriteln(`\x1b[1;31m${credB64}\x1b[0m`);
+                    return;
+                }
+                const credentialId = Uint8Array.from(atob(credB64), c => c.charCodeAt(0));
+                await window.SshKeystore.saveHardware(keyID, comment, pass, credentialId, pubkey);
+                termWriteln(`\x1b[1;32m${t('webauthn.key_saved')}\x1b[0m`);
+            } else {
+                _ephemeralKeyIDs.add(keyID);
+                termWriteln(`\x1b[2m${t('webauthn.ephemeral')}\x1b[0m`);
+            }
+
+            termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
+        } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            termWriteln(`\x1b[1;31m${msg}\x1b[0m`);
+        }
     }
 
     async function handleSSHImport(args) {
@@ -763,8 +1038,11 @@
         termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
 
         if (save) {
-            if (!window.SshKeystore) {
-                termWriteln('\x1b[1;31mKeystore not available\x1b[0m');
+            if (!window.SshKeystore || !(await window.SshKeystore.available())) {
+                termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
+                termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+                _ephemeralKeyIDs.add(keyID);
+                termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
                 return;
             }
             const pass = await readPassphrase('Passphrase (encrypt key): ');
@@ -798,6 +1076,7 @@
                 line = '';
                 termWrite('\r\n');
                 if (cmd) await handleCommand(cmd);
+                setTermHandler(shellInputFn);
                 prompt();
             } else if (code === 3) { // Ctrl-C — cancel current input
                 if (line.length) termWrite('^C');
@@ -849,15 +1128,27 @@
             // If a persistent key ID was specified, decrypt and load it first.
             if (keyID && !_ephemeralKeyIDs.has(keyID) && window.SshKeystore) {
                 const stored = await window.SshKeystore.list();
-                if (stored.some(k => k.id === keyID)) {
+                const keyInfo = stored.find(k => k.id === keyID);
+                if (keyInfo) {
                     const pass = await readPassphrase(`Passphrase for key ${keyID}: `);
                     if (pass === null) { termWriteln('Cancelled.'); return; }
                     try {
-                        const pemBytes = await window.SshKeystore.load(keyID, pass);
-                        const wfs = window.__wfs;
-                        const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
-                        await wfs.writeFile(`cap/${kmCap}/import`, pemBytes);
-                        // keyID should match after import
+                        if (keyInfo.hardware) {
+                            // Hardware key — load credentialId and register WebAuthn signer
+                            const record = await window.SshKeystore.loadHardware(keyID, pass);
+                            const wfs = window.__wfs;
+                            const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
+                            const credB64 = btoa(String.fromCharCode(...record.credentialId));
+                            const payload = credB64 + '\n' + record.publicKeySSH + '\n';
+                            await wfs.writeFile(`cap/${kmCap}/import_webauthn`,
+                                new TextEncoder().encode(payload));
+                        } else {
+                            // Software key — existing PEM import flow
+                            const pemBytes = await window.SshKeystore.load(keyID, pass);
+                            const wfs = window.__wfs;
+                            const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
+                            await wfs.writeFile(`cap/${kmCap}/import`, pemBytes);
+                        }
                     } catch (e) {
                         termWriteln(`\x1b[1;31m${e.message}\x1b[0m`);
                         return;
@@ -915,7 +1206,7 @@
         if (cmd === 'help') {
             termWriteln(t('boot.help_header'));
             termWriteln(t('boot.help_ssh'));
-            termWriteln('\x1b[0;32mssh-keygen [-s] [-C comment]\x1b[0m — generate ed25519 key (-s to save)');
+            termWriteln('\x1b[0;32mssh-keygen [-t sk] [-s] [-C comment]\x1b[0m — generate key (-t sk for hardware key, -s to save)');
             termWriteln('\x1b[0;32mssh-import [-s] [-C comment]\x1b[0m — import PEM private key');
             termWriteln('\x1b[0;32mkeys\x1b[0m — list loaded and saved SSH keys');
             termWriteln('\x1b[0;32mconnect\x1b[0m — connect (or reconnect) to Tor');

@@ -106,5 +106,12 @@
   "ssh.hostkey_confirm":  "Accept and save? [y/N] ",
   "ssh.hostkey_known":    "Host key verified.",
   "ssh.hostkey_accepted": "Host key saved.",
-  "ssh.hostkey_rejected": "Host key rejected."
+  "ssh.hostkey_rejected": "Host key rejected.",
+
+  "webauthn.touch_create": "Touch your security key\u2026",
+  "webauthn.touch_sign": "Touch your security key\u2026",
+  "webauthn.key_generated": "Key generated (hardware):",
+  "webauthn.key_saved": "Key saved to keystore.",
+  "webauthn.ephemeral": "Ephemeral \u2014 will be lost on page reload. Use -s to save.",
+  "webauthn.prf_unsupported": "Your browser or security key doesn't support hardware keys (PRF extension required). Requires Chrome 116+, Edge 116+, or Safari 18+. Firefox is not supported."
 }

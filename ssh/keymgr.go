@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
@@ -26,6 +27,8 @@ type KeyMeta struct {
 	ID             string
 	Comment        string
 	PublicKeySSH   string // authorized_keys format
+	Hardware       bool   // true for WebAuthn-backed keys
+	CredentialID   []byte // WebAuthn credential ID (only for hardware keys)
 }
 
 // KeyRegistry holds SSH signers in WASM memory, keyed by a short ID derived
@@ -131,6 +134,70 @@ func (r *KeyRegistry) Import(pemData []byte) (KeyMeta, error) {
 	return meta, nil
 }
 
+// GenerateWebAuthn creates a WebAuthn credential and derives an ed25519 keypair
+// from the PRF extension. The user must touch their security key.
+func (r *KeyRegistry) GenerateWebAuthn(comment string) (KeyMeta, error) {
+	signer, credentialID, _, err := NewWebAuthnSigner()
+	if err != nil {
+		return KeyMeta{}, fmt.Errorf("webauthn keygen: %w", err)
+	}
+
+	pub := signer.PublicKey()
+	id := keyID(pub)
+
+	pubLine := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pub)))
+	if comment != "" {
+		pubLine += " " + comment
+	}
+
+	meta := KeyMeta{
+		ID:           id,
+		Comment:      comment,
+		PublicKeySSH: pubLine,
+		Hardware:     true,
+		CredentialID: credentialID,
+	}
+
+	r.mu.Lock()
+	r.keys[id] = signer
+	r.meta[id] = meta
+	r.mu.Unlock()
+
+	return meta, nil
+}
+
+// RegisterWebAuthn registers a previously-created WebAuthn credential from
+// a persisted credentialId and authorized_keys public key line.
+func (r *KeyRegistry) RegisterWebAuthn(credentialID []byte, authorizedKey string) (KeyMeta, error) {
+	pub, comment, _, _, err := gossh.ParseAuthorizedKey([]byte(authorizedKey))
+	if err != nil {
+		return KeyMeta{}, fmt.Errorf("parse public key: %w", err)
+	}
+
+	signer := &WebAuthnSigner{
+		pubKey:       pub,
+		credentialID: credentialID,
+	}
+
+	id := keyID(pub)
+	pubLine := strings.TrimSpace(authorizedKey)
+
+	meta := KeyMeta{
+		ID:           id,
+		Comment:      comment,
+		PublicKeySSH: pubLine,
+		Hardware:     true,
+		CredentialID: credentialID,
+	}
+
+	r.mu.Lock()
+	r.keys[id] = signer
+	r.meta[id] = meta
+	r.mu.Unlock()
+
+	return meta, nil
+}
+
 // Get returns the signer for the given key ID.
 func (r *KeyRegistry) Get(id string) (gossh.Signer, bool) {
 	r.mu.RLock()
@@ -201,15 +268,12 @@ func KeymgrAllocator() cap.Allocator {
 			return fskit.Entry(name, 0444, []byte(pub+"\n")).Open(".")
 		})
 
-		// pubkey_pem — read the PKCS8 PEM of the private key (one-shot: cleared after read)
+		// pubkey_pem — read the PKCS8 PEM of the private key.
+		// PEM stays available until the next generate/import replaces it.
+		// Cleared by keymgrCtlFile (generate) and keymgrImportFile (import).
 		r.Extra["pubkey_pem"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
 			st.mu.Lock()
 			data := st.lastPEM
-			// Zero and clear — one-shot read.
-			for i := range st.lastPEM {
-				st.lastPEM[i] = 0
-			}
-			st.lastPEM = nil
 			st.mu.Unlock()
 			if data == nil {
 				return fskit.Entry(name, 0400, []byte("error: no PEM available\n")).Open(".")
@@ -223,11 +287,43 @@ func KeymgrAllocator() cap.Allocator {
 			var sb strings.Builder
 			for _, k := range keys {
 				sb.WriteString(k.ID)
+				if k.Hardware {
+					sb.WriteString(" [hardware]")
+				}
 				sb.WriteString(" ")
 				sb.WriteString(k.PublicKeySSH)
 				sb.WriteString("\n")
 			}
 			return fskit.Entry(name, 0444, []byte(sb.String())).Open(".")
+		})
+
+		// credential_id — read base64-encoded credential ID of the last generated hardware key
+		r.Extra["credential_id"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
+			st.mu.Lock()
+			cred := st.lastMeta.CredentialID
+			st.mu.Unlock()
+			if cred == nil {
+				return fskit.Entry(name, 0444, []byte("error: no credential ID\n")).Open(".")
+			}
+			encoded := base64.StdEncoding.EncodeToString(cred)
+			return fskit.Entry(name, 0444, []byte(encoded+"\n")).Open(".")
+		})
+
+		// hardware — read whether the last generated key is hardware-backed
+		r.Extra["hardware"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
+			st.mu.Lock()
+			hw := st.lastMeta.Hardware
+			st.mu.Unlock()
+			val := "false"
+			if hw {
+				val = "true"
+			}
+			return fskit.Entry(name, 0444, []byte(val+"\n")).Open(".")
+		})
+
+		// import_webauthn — write "base64-credentialId\nauthorized-keys-line\n" to register a hardware key
+		r.Extra["import_webauthn"] = fskit.OpenFunc(func(ctx context.Context, name string) (fs.File, error) {
+			return &keymgrImportWebAuthnFile{st: st, name: name}, nil
 		})
 
 		return nil, nil
@@ -263,6 +359,20 @@ func (f *keymgrCtlFile) Close() error {
 		f.st.mu.Lock()
 		f.st.lastMeta = meta
 		f.st.lastPEM = pemBytes
+		f.st.mu.Unlock()
+
+	case cmd == "generate-webauthn" || strings.HasPrefix(cmd, "generate-webauthn "):
+		comment := ""
+		if len(cmd) > len("generate-webauthn ") {
+			comment = cmd[len("generate-webauthn "):]
+		}
+		meta, err := registry.GenerateWebAuthn(comment)
+		if err != nil {
+			return err
+		}
+		f.st.mu.Lock()
+		f.st.lastMeta = meta
+		f.st.lastPEM = nil
 		f.st.mu.Unlock()
 
 	case strings.HasPrefix(cmd, "delete "):
@@ -304,6 +414,52 @@ func (f *keymgrImportFile) Close() error {
 	f.st.mu.Lock()
 	f.st.lastMeta = meta
 	f.st.lastPEM = nil // import doesn't produce PEM output
+	f.st.mu.Unlock()
+	return nil
+}
+
+// keymgrImportWebAuthnFile accepts "base64-credentialId\nauthorized-keys-line\n"
+// and registers a WebAuthn hardware key signer in the registry.
+type keymgrImportWebAuthnFile struct {
+	st   *keymgrState
+	name string
+	buf  []byte
+}
+
+func (f *keymgrImportWebAuthnFile) Stat() (fs.FileInfo, error) { return fskit.Entry(f.name, 0200), nil }
+func (f *keymgrImportWebAuthnFile) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (f *keymgrImportWebAuthnFile) Write(p []byte) (int, error) {
+	f.buf = append(f.buf, p...)
+	return len(p), nil
+}
+
+func (f *keymgrImportWebAuthnFile) Close() error {
+	if len(f.buf) == 0 {
+		return nil
+	}
+	lines := strings.SplitN(strings.TrimRight(string(f.buf), "\n"), "\n", 2)
+	if len(lines) < 2 {
+		return fmt.Errorf("import_webauthn: expected credentialId and public key lines")
+	}
+
+	credentialID, err := base64.StdEncoding.DecodeString(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return fmt.Errorf("import_webauthn: decode credential ID: %w", err)
+	}
+
+	authorizedKey := strings.TrimSpace(lines[1])
+	meta, err := registry.RegisterWebAuthn(credentialID, authorizedKey)
+	if err != nil {
+		f.st.mu.Lock()
+		f.st.lastMeta = KeyMeta{}
+		f.st.lastPEM = nil
+		f.st.mu.Unlock()
+		return err
+	}
+
+	f.st.mu.Lock()
+	f.st.lastMeta = meta
+	f.st.lastPEM = nil
 	f.st.mu.Unlock()
 	return nil
 }

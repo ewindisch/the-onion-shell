@@ -16,7 +16,7 @@ import (
 
 // bitcoinAddress is compiled into the binary; the only way to change it without
 // a recompile is to patch the WASM binary itself.
-const bitcoinAddress = "bc1qzme7tqdksp9rr69xzautq05vy8v85v6pvs9lgh"
+const bitcoinAddress = "<insert sponsorship address here>"
 
 // hideSponsorLink is set to "1" at build time via -ldflags when --no-sponsor
 // is passed to build.sh.  The sponsor element is still injected into the shadow

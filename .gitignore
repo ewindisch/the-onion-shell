@@ -10,6 +10,9 @@ web/index.html
 web/service-worker.js
 web/js/hashes.js
 
+# Generated icon (apple-touch-icon, built from SVG by gen-icons.sh)
+web/icons/icon-192.png
+
 # Compiled host binaries
 /wanix-shell
 
@@ -20,4 +23,4 @@ web/arti-pkg/
 web/ladybird/
 
 # Playwright test artifacts
-web/tests/test-results/
+tests/e2e/test-results/

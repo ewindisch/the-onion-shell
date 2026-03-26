@@ -32,6 +32,8 @@ import (
 var precacheAssets = []string{
 	"index.html",
 	"manifest.json",
+	"icons/icon.svg",
+	"icons/icon-maskable.svg",
 	"css/style.css",
 	"css/xterm.min.css",
 	"wasm_exec.js",
@@ -109,6 +111,8 @@ func main() {
 	if len(os.Args) > 1 {
 		webDir = os.Args[1]
 	}
+	// Templates live in web-templates/, not in the distributed web/ directory.
+	tmplDir := filepath.Join(filepath.Dir(webDir), "web-templates")
 
 	fmt.Printf(">>> build-web: hashing %d assets in %s/\n", len(allAssets), webDir)
 
@@ -153,13 +157,13 @@ func main() {
 	fmt.Printf("    js/hashes.js: %s...%s\n", h[:4], h[len(h)-4:])
 
 	// Phase 4: render service-worker.js from template.
-	if err := renderServiceWorker(webDir, hashes); err != nil {
+	if err := renderServiceWorker(tmplDir, webDir, hashes); err != nil {
 		fatalf("render service-worker.js: %v", err)
 	}
 	fmt.Println("    rendered: service-worker.js")
 
 	// Phase 5: render index.html from template.
-	if err := renderIndexHTML(webDir, hashes); err != nil {
+	if err := renderIndexHTML(tmplDir, webDir, hashes); err != nil {
 		fatalf("render index.html: %v", err)
 	}
 	fmt.Println("    rendered: index.html")
@@ -198,11 +202,11 @@ func writeHashesJS(webDir string, hashes map[string]string) error {
 	return os.WriteFile(filepath.Join(webDir, "js", "hashes.js"), []byte(sb.String()), 0644)
 }
 
-// renderServiceWorker reads service-worker.js.tmpl, replaces the
+// renderServiceWorker reads service-worker.js.tmpl from tmplDir, replaces the
 // {{GENERATED_BLOCK}} marker with PRECACHE_URLS + INTEGRITY_MAP, and writes
-// service-worker.js.
-func renderServiceWorker(webDir string, hashes map[string]string) error {
-	tmplPath := filepath.Join(webDir, "service-worker.js.tmpl")
+// service-worker.js to webDir.
+func renderServiceWorker(tmplDir, webDir string, hashes map[string]string) error {
+	tmplPath := filepath.Join(tmplDir, "service-worker.js.tmpl")
 	src, err := os.ReadFile(tmplPath)
 	if err != nil {
 		return err
@@ -241,10 +245,11 @@ func buildSWBlock(hashes map[string]string) string {
 	return sb.String()
 }
 
-// renderIndexHTML reads index.html.tmpl, injects integrity= attributes on all
-// <script src> and <link href> tags for precached assets, and writes index.html.
-func renderIndexHTML(webDir string, hashes map[string]string) error {
-	tmplPath := filepath.Join(webDir, "index.html.tmpl")
+// renderIndexHTML reads index.html.tmpl from tmplDir, injects integrity=
+// attributes on all <script src> and <link href> tags, and writes index.html
+// to webDir.
+func renderIndexHTML(tmplDir, webDir string, hashes map[string]string) error {
+	tmplPath := filepath.Join(tmplDir, "index.html.tmpl")
 	src, err := os.ReadFile(tmplPath)
 	if err != nil {
 		return err

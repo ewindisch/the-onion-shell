@@ -382,12 +382,10 @@
         // Reset cancel signal for this connection attempt.
         if (dialing) dialing.resetCancel();
 
-        // Show cancel action in modal.
+        // Show cancel button in modal.
         if (dialing) {
             dialing.resetSteps();
-            dialing.setActions([{ label: t('dialing.cancel') || 'Cancel', handler: () => {
-                if (dialing._cancelReject) dialing._cancelReject();
-            }}]);
+            dialing.step('snowflake');
             dialing.showCancel();
         }
 
@@ -397,6 +395,7 @@
                 dialing ? dialing.cancelSignal : new Promise(() => {}),
             ]);
 
+            if (dialing) dialing.step('bootstrap');
             await Promise.race([
                 bootstrapTor(sfCapID, (frac, msg) => {
                     if (dialing) {
@@ -839,11 +838,12 @@
         const capNum = (await wfs.readText('cap/new/keymgr')).trim();
         const listText = (await wfs.readText(`cap/${capNum}/list`)).trim();
 
-        // List persistent keys from IndexedDB
-        let persistent = [];
-        if (window.SshKeystore) {
-            persistent = await window.SshKeystore.list();
-        }
+        // List persistent keys from vault
+        const keysPage = window.OshVault.page('keys');
+        const vaultKeys = keysPage.entries();
+        const persistent = Object.keys(vaultKeys).map(id => ({
+            id, label: vaultKeys[id].label, hardware: !!vaultKeys[id].hardware,
+        }));
 
         if (!listText && persistent.length === 0) {
             termWriteln('\x1b[2mNo keys loaded.\x1b[0m');
@@ -919,28 +919,28 @@
         termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
 
         if (save) {
-            if (!window.SshKeystore || !(await window.SshKeystore.available())) {
-                termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
-                termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+            if (window.OshVault.mode !== 'vault') {
+                termWriteln(`\x1b[1;31m${t('vault.save_requires_vault')}\x1b[0m`);
                 _ephemeralKeyIDs.add(keyID);
                 termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
                 return;
             }
-            const pass = await readPassphrase('Passphrase (encrypt key): ');
-            if (pass === null) { termWriteln('Cancelled.'); return; }
-            if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
-            const pass2 = await readPassphrase('Confirm passphrase: ');
-            if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
-
             // Read the PEM from the cap
             const pemText = await wfs.readText(`cap/${capNum}/pubkey_pem`);
             if (pemText.startsWith('error:')) {
                 termWriteln(`\x1b[1;31m${pemText.trim()}\x1b[0m`);
                 return;
             }
-            const pemBytes = new TextEncoder().encode(pemText);
-            await window.SshKeystore.save(keyID, comment, pass, pemBytes);
-            termWriteln(`\x1b[1;32mKey saved to keystore.\x1b[0m`);
+            const keysPage = window.OshVault.page('keys');
+            keysPage.set(keyID, {
+                label: comment,
+                hardware: false,
+                pem: pemText,
+                publicKeySSH: pubkey,
+                createdAt: new Date().toISOString(),
+            });
+            await keysPage.save();
+            termWriteln(`\x1b[1;32mKey saved to vault.\x1b[0m`);
         } else {
             _ephemeralKeyIDs.add(keyID);
             termWriteln('\x1b[2mEphemeral — will be lost on page reload. Use -s to save.\x1b[0m');
@@ -971,27 +971,27 @@
             termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
 
             if (save) {
-                if (!window.SshKeystore || !(await window.SshKeystore.available())) {
-                    termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
-                    termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+                if (window.OshVault.mode !== 'vault') {
+                    termWriteln(`\x1b[1;31m${t('vault.save_requires_vault')}\x1b[0m`);
                     _ephemeralKeyIDs.add(keyID);
                     termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
                     return;
                 }
-                const pass = await readPassphrase('Passphrase (encrypt credential): ');
-                if (pass === null) { termWriteln('Cancelled.'); return; }
-                if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
-                const pass2 = await readPassphrase('Confirm passphrase: ');
-                if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
-
                 // Read credential ID from cap
                 const credB64 = (await wfs.readText(`cap/${capNum}/credential_id`)).trim();
                 if (credB64.startsWith('error:')) {
                     termWriteln(`\x1b[1;31m${credB64}\x1b[0m`);
                     return;
                 }
-                const credentialId = Uint8Array.from(atob(credB64), c => c.charCodeAt(0));
-                await window.SshKeystore.saveHardware(keyID, comment, pass, credentialId, pubkey);
+                const keysPage = window.OshVault.page('keys');
+                keysPage.set(keyID, {
+                    label: comment,
+                    hardware: true,
+                    credentialId: credB64,
+                    publicKeySSH: pubkey,
+                    createdAt: new Date().toISOString(),
+                });
+                await keysPage.save();
                 termWriteln(`\x1b[1;32m${t('webauthn.key_saved')}\x1b[0m`);
             } else {
                 _ephemeralKeyIDs.add(keyID);
@@ -1038,22 +1038,22 @@
         termWriteln(`\x1b[2m${pubkey}\x1b[0m`);
 
         if (save) {
-            if (!window.SshKeystore || !(await window.SshKeystore.available())) {
-                termWriteln('\x1b[1;31mKey storage requires IndexedDB (available in installed PWA mode).\x1b[0m');
-                termWriteln('\x1b[2mKey is loaded for this session. Use without -s.\x1b[0m');
+            if (window.OshVault.mode !== 'vault') {
+                termWriteln(`\x1b[1;31m${t('vault.save_requires_vault')}\x1b[0m`);
                 _ephemeralKeyIDs.add(keyID);
                 termWriteln(`Use with: \x1b[1mssh -i ${keyID} user@host\x1b[0m`);
                 return;
             }
-            const pass = await readPassphrase('Passphrase (encrypt key): ');
-            if (pass === null) { termWriteln('Cancelled.'); return; }
-            if (pass === '') { termWriteln('\x1b[1;31mEmpty passphrase not allowed\x1b[0m'); return; }
-            const pass2 = await readPassphrase('Confirm passphrase: ');
-            if (pass2 !== pass) { termWriteln('\x1b[1;31mPassphrases do not match\x1b[0m'); return; }
-
-            const pemBytes = new TextEncoder().encode(pemText);
-            await window.SshKeystore.save(keyID, comment, pass, pemBytes);
-            termWriteln(`\x1b[1;32mKey saved to keystore.\x1b[0m`);
+            const keysPage = window.OshVault.page('keys');
+            keysPage.set(keyID, {
+                label: comment,
+                hardware: false,
+                pem: pemText,
+                publicKeySSH: pubkey,
+                createdAt: new Date().toISOString(),
+            });
+            await keysPage.save();
+            termWriteln(`\x1b[1;32mKey saved to vault.\x1b[0m`);
         } else {
             _ephemeralKeyIDs.add(keyID);
             termWriteln('\x1b[2mEphemeral — will be lost on page reload. Use -s to save.\x1b[0m');
@@ -1125,32 +1125,25 @@
                 termWriteln(`\x1b[1;31musage: ssh [-i key-id] [-l user] [-p port] [user@]host\x1b[0m`);
                 return;
             }
-            // If a persistent key ID was specified, decrypt and load it first.
-            if (keyID && !_ephemeralKeyIDs.has(keyID) && window.SshKeystore) {
-                const stored = await window.SshKeystore.list();
-                const keyInfo = stored.find(k => k.id === keyID);
-                if (keyInfo) {
-                    const pass = await readPassphrase(`Passphrase for key ${keyID}: `);
-                    if (pass === null) { termWriteln('Cancelled.'); return; }
+            // If a persistent key ID was specified, load it from vault.
+            if (keyID && !_ephemeralKeyIDs.has(keyID)) {
+                const keysPage = window.OshVault.page('keys');
+                const keyData = keysPage.get(keyID);
+                if (keyData) {
                     try {
-                        if (keyInfo.hardware) {
-                            // Hardware key — load credentialId and register WebAuthn signer
-                            const record = await window.SshKeystore.loadHardware(keyID, pass);
-                            const wfs = window.__wfs;
-                            const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
-                            const credB64 = btoa(String.fromCharCode(...record.credentialId));
-                            const payload = credB64 + '\n' + record.publicKeySSH + '\n';
+                        const wfs = window.__wfs;
+                        const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
+                        if (keyData.hardware) {
+                            const payload = keyData.credentialId + '\n' + keyData.publicKeySSH + '\n';
                             await wfs.writeFile(`cap/${kmCap}/import_webauthn`,
                                 new TextEncoder().encode(payload));
                         } else {
-                            // Software key — existing PEM import flow
-                            const pemBytes = await window.SshKeystore.load(keyID, pass);
-                            const wfs = window.__wfs;
-                            const kmCap = (await wfs.readText('cap/new/keymgr')).trim();
+                            const pemBytes = new TextEncoder().encode(keyData.pem);
                             await wfs.writeFile(`cap/${kmCap}/import`, pemBytes);
                         }
                     } catch (e) {
-                        termWriteln(`\x1b[1;31m${e.message}\x1b[0m`);
+                        const msg = e instanceof Error ? e.message : String(e);
+                        termWriteln(`\x1b[1;31m${msg}\x1b[0m`);
                         return;
                     }
                 }
@@ -1243,9 +1236,8 @@
         const keyType = fields.type    ?? 'unknown';
 
         const hostKey = await hashHost(host);
-        let known = {};
-        try { known = JSON.parse(localStorage.getItem('osh-hostkeys') || '{}'); } catch (_) {}
-        const stored = known[hostKey];
+        const hostsPage = window.OshVault.page('hosts');
+        const stored = hostsPage.get(hostKey);
 
         if (stored === fp) {
             termWriteln(`\x1b[2m${t('ssh.hostkey_known')}\x1b[0m`);
@@ -1265,8 +1257,8 @@
         termWrite('\r\n');
 
         if (accepted) {
-            known[hostKey] = fp;
-            localStorage.setItem('osh-hostkeys', JSON.stringify(known));
+            hostsPage.set(hostKey, fp);
+            hostsPage.save().catch(() => {}); // best-effort persist
             termWriteln(`\x1b[2m${t('ssh.hostkey_accepted')}\x1b[0m`);
         }
         return accepted;
@@ -1510,8 +1502,6 @@
         // Abort if capability check failed — error UI already shown by compat.js
         if (!window.__oshCaps?.ok) return;
 
-        let dialing = null;
-
         try {
             initTerminal();
 
@@ -1541,11 +1531,22 @@
                 return;
             }
 
+            // ── Session / vault mode selection ───────────────────────────────
+            dialing.step('session');
+            const session = await window.showVaultModal();
+            // session = { mode: 'anonymous' | 'vault' }
+            // Pages are now available: window.OshVault.page('keys'), etc.
+            window.mountLockButton();
+
+            // Set TOR_DIR_CACHE_ENABLED based on mode
+            const isPwa = window.matchMedia('(display-mode: standalone)').matches
+                        || window.navigator.standalone === true;
+            window.TOR_DIR_CACHE_ENABLED = session.mode === 'vault' && isPwa;
+
             // ── Security environment scan ─────────────────────────────────────
             // Run before the kernel loads so any T1/T2/T4/T5 issues are visible
             // in the terminal before heavy assets download.
             if (monitor) {
-                dialing.step('security');
                 const grade = await monitor.scan();
                 window.__oshUI?.setGrade?.(grade, monitor.gradeLabel(), null);
                 // Start random-jitter heartbeat (15–45 s) for ongoing monitoring.
@@ -1627,7 +1628,6 @@
             await setupVFS();
 
             // ── Connection phase (connectTor manages modal actions internally) ──
-            dialing.step('snowflake');
             await connectTor(userConfig);
 
             // "You've got Tor!" moment — complete() animates then hides modal

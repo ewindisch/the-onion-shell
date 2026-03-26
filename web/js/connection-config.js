@@ -61,6 +61,13 @@
     // ── Load / save preference ───────────────────────────────────────────────
 
     function loadPreference() {
+        // Read from vault prefs page if available, fall back to localStorage for migration
+        if (window.OshVault && window.OshVault.mode) {
+            const prefsPage = window.OshVault.page('prefs');
+            const saved = prefsPage.get('connconf');
+            if (saved && saved.v === STORAGE_VER) return saved;
+            return null;
+        }
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
             if (!raw) return null;
@@ -70,6 +77,15 @@
     }
 
     function savePreference(data) {
+        if (window.OshVault && window.OshVault.mode === 'vault') {
+            const prefsPage = window.OshVault.page('prefs');
+            prefsPage.set('connconf', { v: STORAGE_VER, ...data });
+            prefsPage.save().catch(() => {});
+            return;
+        }
+        // Anonymous mode: no-op (don't write to localStorage)
+        if (window.OshVault && window.OshVault.mode === 'anonymous') return;
+        // Fallback for pre-vault code paths
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: STORAGE_VER, ...data })); }
         catch (_) {}
     }

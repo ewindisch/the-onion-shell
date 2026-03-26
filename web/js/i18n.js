@@ -20,6 +20,17 @@
         ckb: { nativeName: '\u06a9\u0648\u0631\u062f\u06cc',    dir: 'rtl' },
         kmr: { nativeName: 'Kurd\u00ee',    dir: 'ltr' },
         ru:  { nativeName: '\u0420\u0443\u0441\u0441\u043a\u0438\u0439',  dir: 'ltr' },
+        hi:  { nativeName: '\u0939\u093f\u0928\u094d\u0926\u0940',      dir: 'ltr' },
+        es:  { nativeName: 'Espa\u00f1ol',  dir: 'ltr' },
+        fr:  { nativeName: 'Fran\u00e7ais', dir: 'ltr' },
+        bn:  { nativeName: '\u09ac\u09be\u0982\u09b2\u09be',    dir: 'ltr' },
+        pt:  { nativeName: 'Portugu\u00eas', dir: 'ltr' },
+        id:  { nativeName: 'Indonesia', dir: 'ltr' },
+        ja:  { nativeName: '\u65e5\u672c\u8a9e',    dir: 'ltr' },
+        sw:  { nativeName: 'Kiswahili', dir: 'ltr' },
+        am:  { nativeName: '\u12a0\u121b\u122d\u129b',    dir: 'ltr' },
+        so:  { nativeName: 'Soomaali',  dir: 'ltr' },
+        he:  { nativeName: '\u05e2\u05d1\u05e8\u05d9\u05ea',    dir: 'rtl' },
     };
 
     const STORAGE_KEY = 'osh-lang';

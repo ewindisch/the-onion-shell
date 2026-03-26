@@ -143,6 +143,10 @@ func main() {
 		}()
 	}
 
+	// Export Argon2id key derivation and zxcvbn password scoring to JS.
+	initArgon2()
+	initZxcvbn()
+
 	// Wait for InitSponsor to complete before signalling readiness to JS.
 	// Without this, boot.js can call assertSponsorPresent before sponsorLive
 	// is true, causing a spurious "sponsor element not present" error.

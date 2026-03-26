@@ -20,7 +20,7 @@
 (function () {
     'use strict';
 
-    const STEP_KEYS = ['init', 'config', 'arti', 'kernel', 'snowflake', 'bootstrap', 'connected'];
+    const STEP_KEYS = ['init', 'session', 'config', 'arti', 'kernel', 'snowflake', 'bootstrap', 'connected'];
     const SPINNER = ['◌', '◔', '◑', '◕'];
 
     function t(key, params) {
@@ -41,6 +41,7 @@
 
     const STEP_LABELS = [
         ['init',      'dialing.step_init'],
+        ['session',   'dialing.step_session'],
         ['config',    'dialing.step_config'],
         ['arti',      'dialing.step_arti'],
         ['kernel',    'dialing.step_kernel'],

@@ -62,14 +62,7 @@ func awaitPromise(promise js.Value) (js.Value, error) {
 		onReject.Release()
 		msg := "promise rejected"
 		if len(args) > 0 {
-			v := args[0]
-			// JS Error objects: extract .message instead of relying on .String()
-			// which may produce "[object Object]" depending on the runtime.
-			if m := v.Get("message"); !m.IsUndefined() && !m.IsNull() {
-				msg = m.String()
-			} else {
-				msg = v.String()
-			}
+			msg = args[0].String()
 		}
 		errCh <- fmt.Errorf("%s", msg)
 		return nil

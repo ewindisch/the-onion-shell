@@ -427,16 +427,16 @@ func injectSponsor() {
 	// ── Safety pill + log popover ─────────────────────────────────────────────
 	pill := doc.Call("createElement", "button")
 	pill.Set("className", "osh-safety")
-	pill.Set("title", "Browser safety — click for log")
+	pill.Set("title", "Security log")
 
 	lockIcon := doc.Call("createElement", "span")
 	lockIcon.Set("className", "osh-safety-lock")
-	lockIcon.Set("textContent", "🔒")
+	lockIcon.Set("textContent", "\U0001F4DC")
 	lockIcon.Get("style").Set("color", "hsl(120,60%,50%)") // green = no findings
 	pill.Call("appendChild", lockIcon)
 
 	pillLabel := doc.Call("createElement", "span")
-	pillLabel.Set("textContent", "Safety")
+	pillLabel.Set("textContent", "Logs")
 	pill.Call("appendChild", pillLabel)
 	shadow.Call("appendChild", pill)
 

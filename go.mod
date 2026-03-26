@@ -16,6 +16,7 @@ replace github.com/hugelgupf/p9 => github.com/progrium/p9 v0.0.0-20251108235831-
 
 require (
 	github.com/hugelgupf/p9 v0.3.1-0.20240118043522-6f4f11e5296e
+	github.com/nbutton23/zxcvbn-go v0.0.0-20210217022336-fa2cb2858354
 	gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2 v2.10.1
 	golang.org/x/crypto v0.41.0
 	tractor.dev/toolkit-go v0.0.0-20250103001615-9a6753936c19

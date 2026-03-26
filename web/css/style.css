@@ -37,17 +37,18 @@ body {
     background: #0d0d1a;
 }
 
+/* Light DOM fallback — visible until Go WASM shadow DOM takes over */
 #header-controls {
     display: flex;
     align-items: center;
     gap: 0.5rem;
     flex-shrink: 0;
 }
-
-#header h1 {
+#header-title {
     font-size: 1.5rem;
     font-weight: 600;
     color: #9d4edd;
+    margin: 0;
 }
 
 #status {
@@ -785,7 +786,7 @@ body {
 /* ── RTL layout adjustments ──────────────────────────────────────────── */
 
 [dir=rtl] #header         { flex-direction: row-reverse; }
-[dir=rtl] #header-controls { flex-direction: row-reverse; }
+/* #header-controls RTL handled inside Go's shadow DOM via :host(.osh-rtl) */
 [dir=rtl] .disclaimer-modal { text-align: right; }
 [dir=rtl] .disclaimer-affiliation {
     border-left: none;
@@ -915,9 +916,7 @@ footer a:hover {
         padding: 0.5rem;
     }
 
-    #header h1 {
-        font-size: 1.25rem;
-    }
+    #header-title { font-size: 1.25rem; }
 
     #terminal {
         min-height: 300px;
@@ -1150,24 +1149,4 @@ footer a:hover {
     width: auto;
 }
 
-/* End Session button */
-.osh-lock-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.3rem;
-    background: none;
-    border: 1px solid #2a2a50;
-    border-radius: 6px;
-    color: #7090c0;
-    cursor: pointer;
-    font-size: 0.75rem;
-    padding: 0.2rem 0.5rem;
-    transition: border-color 0.15s, color 0.15s;
-    font-family: inherit;
-    line-height: 1;
-    white-space: nowrap;
-}
-.osh-lock-btn:hover {
-    border-color: #e74c3c;
-    color: #e74c3c;
-}
+/* End Session button is inside Go's shadow DOM — styled there */

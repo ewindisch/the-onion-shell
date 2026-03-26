@@ -122,7 +122,7 @@
                 document.body.appendChild(this._backdrop);
                 this._trapFocus();
                 window.addEventListener('i18n-locale-changed',
-                    this._onLocale = () => this._relabel());
+                    this._onLocale = () => this._rebuild());
             });
         }
 
@@ -445,15 +445,35 @@
             setTimeout(cleanup, 350);
         }
 
-        _relabel() {
-            for (const prof of PROFILES) {
-                const els = this._cardEls[prof.key];
-                if (els) {
-                    els.name.textContent = t(prof.labelKey);
-                    els.note.textContent = t(prof.noteKey);
-                }
+        /** Rebuild the entire modal DOM on locale change, preserving form state. */
+        _rebuild() {
+            if (!this._backdrop) return;
+
+            // Capture current form state.
+            let selectedProfile = 'restricted';
+            for (const [key, radio] of Object.entries(this._radioEls)) {
+                if (radio.checked) { selectedProfile = key; break; }
             }
-            this._updateRdvNote(this._rdvSel?.value);
+            const pref = {
+                rendezvous:    this._rdvSel?.value || 'direct',
+                ampProxy:      this._ampProxyInput?.value || '',
+                sqsQueue:      this._sqsQueueInput?.value || '',
+                sqsCreds:      this._sqsCredsInput?.value || '',
+                stunOverride:  this._stunCheckbox?.checked || false,
+                stunServers:   this._stunTA?.value || '',
+            };
+
+            // Rebuild: swap the modal element inside the existing backdrop.
+            const oldModal = this._backdrop.querySelector('.connconf-modal');
+            this._cardEls = {};
+            this._radioEls = {};
+            const oldBackdrop = this._backdrop;
+            this._build(selectedProfile, pref);
+            const newModal = this._backdrop.querySelector('.connconf-modal');
+            if (oldModal && newModal && oldBackdrop) {
+                oldBackdrop.replaceChild(newModal, oldModal);
+                this._backdrop = oldBackdrop;
+            }
         }
 
         _trapFocus() {

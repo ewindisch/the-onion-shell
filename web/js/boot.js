@@ -1522,6 +1522,14 @@
             termWriteln(`\x1b[1;35m${t('boot.title')}\x1b[0m`);
             termWriteln(`${t('boot.initializing')}\n`);
 
+            // ── Start kernel loading early so Go shadow DOM header is ready ──
+            // The WASM fetch + compile is non-blocking. Starting it here means
+            // the Go header (h1, lang selector, status chip) mounts while the
+            // user is still reading the disclaimer / vault modal.
+            termWriteln(t('boot.loading_kernel'));
+            createWanixInstance();
+            const kernelLoadPromise = loadWasm(CONFIG.wasm); // non-blocking
+
             // ── Show disclaimer immediately (no heavy assets needed) ──────────
             const accepted = await window.showDisclaimer();
             if (!accepted) {
@@ -1531,12 +1539,28 @@
                 return;
             }
 
+            // ── Wait for Go header to mount ──────────────────────────────────
+            // Kernel load started before the disclaimer. By now it should be
+            // ready or nearly ready.  Wait for _wasmBooted so the Go shadow DOM
+            // header (h1, lang selector, status chip) is mounted before showing
+            // the vault modal.
+            if (!_wasmBooted) {
+                dialing.step('kernel');
+                const kernelReady = await Promise.race([
+                    waitFor(() => _wasmBooted, 'wanix-ready', 30_000),
+                    kernelLoadPromise.then(({ exit }) => exit).then(() => false),
+                ]);
+                if (!kernelReady) {
+                    throw new Error('Kernel did not start within 30 s');
+                }
+            }
+
             // ── Session / vault mode selection ───────────────────────────────
             dialing.step('session');
             const session = await window.showVaultModal();
             // session = { mode: 'anonymous' | 'vault' }
             // Pages are now available: window.OshVault.page('keys'), etc.
-            window.mountLockButton();
+            window.__oshUI?.setLockVisible?.(true);
 
             // Set TOR_DIR_CACHE_ENABLED based on mode
             const isPwa = window.matchMedia('(display-mode: standalone)').matches
@@ -1552,16 +1576,6 @@
                 // Start random-jitter heartbeat (15–45 s) for ongoing monitoring.
                 monitor.startHeartbeat();
             }
-
-            // ── Start kernel loading NOW, in parallel with the config modal ───
-            // The Go WASM is the heaviest asset on the page. Starting the
-            // fetch + decompression + compilation here means the browser works
-            // through it while the user is reading and choosing their connection
-            // method, eliminating the otherwise-unavoidable frozen-page period
-            // that would otherwise follow the config modal.
-            termWriteln(t('boot.loading_kernel'));
-            createWanixInstance();
-            const kernelLoadPromise = loadWasm(CONFIG.wasm); // non-blocking
 
             // ── Show connection config modal (step: config) ───────────────────
             // Shown immediately while the kernel loads in the background.
@@ -1594,34 +1608,7 @@
                 if (!ok) throw new Error('TorBridge did not initialise within 10 s');
             }
 
-            // ── Wait for kernel (often already done) ──────────────────────────
-            dialing.step('kernel');
-            const { exit: wasmExit } = await kernelLoadPromise;
-
-            // Wait for wanix-ready; fail immediately if the WASM process exits
-            // before signalling ready (e.g. Go panic / log.Fatal at startup).
-            const kernelReady = await Promise.race([
-                waitFor(() => _wasmBooted, 'wanix-ready', 15_000),
-                wasmExit.then(() => false),
-            ]);
-            if (!kernelReady) {
-                // Give the kernel 2 s to exit and fill outputBuf before we give up.
-                // If it never exits (alive-but-stuck), resolve with what we have.
-                const sentinel = { code: -1, output: '' };
-                const { code, output } = await Promise.race([
-                    wasmExit,
-                    new Promise(r => setTimeout(() => r(sentinel), 2_000)),
-                ]);
-                // Show the last ≤10 non-empty lines of Go output (log, panic) in the terminal.
-                const lines = output.split('\n').filter(l => l.trim()).slice(-10);
-                if (lines.length) termWriteln(`\r\n\x1b[2;31m${lines.join('\r\n')}\x1b[0m`);
-                const exitMsg = code > 0
-                    ? `Kernel exit ${code} — see output above`
-                    : code === 0
-                        ? 'Kernel stopped before ready'
-                        : 'Kernel did not start within 15 s';
-                throw new Error(exitMsg);
-            }
+            // Kernel was already awaited before the vault modal.
             termWriteln(`\x1b[1;32m${t('boot.kernel_ready')}\x1b[0m`);
 
             // Set up VFS handle

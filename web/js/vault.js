@@ -397,6 +397,18 @@
                 this._resolve = resolve;
                 this._backdrop = this._build();
                 document.body.appendChild(this._backdrop);
+
+                // Rebuild modal content on locale change.
+                this._localeHandler = () => {
+                    if (!this._backdrop) return;
+                    const oldModal = this._backdrop.querySelector('.vault-modal');
+                    const newBackdrop = this._build();
+                    const newModal = newBackdrop.querySelector('.vault-modal');
+                    if (oldModal && newModal) {
+                        this._backdrop.replaceChild(newModal, oldModal);
+                    }
+                };
+                window.addEventListener('i18n-locale-changed', this._localeHandler);
             });
         }
 
@@ -764,6 +776,10 @@
         }
 
         _finish(result) {
+            if (this._localeHandler) {
+                window.removeEventListener('i18n-locale-changed', this._localeHandler);
+                this._localeHandler = null;
+            }
             if (this._backdrop) {
                 this._backdrop.classList.add('vault-backdrop--fading');
                 const cleanup = () => {
@@ -782,21 +798,6 @@
         }
     }
 
-    // ── Lock button ──────────────────────────────────────────────────────────
-
-    function mountLockButton() {
-        const controls = document.getElementById('header-controls');
-        if (!controls) return;
-        const btn = el('button', 'osh-lock-btn');
-        btn.title = t('vault.end_session_tooltip');
-        const icon = el('span', null, '\u{1F6AA}');
-        const label = el('span', null, t('vault.end_session'));
-        btn.appendChild(icon);
-        btn.appendChild(label);
-        btn.addEventListener('click', () => { window.location.reload(); });
-        controls.insertBefore(btn, controls.firstChild);
-    }
-
     // ── Exports ──────────────────────────────────────────────────────────────
 
     window.OshVault = new OshVault();
@@ -804,6 +805,4 @@
     window.showVaultModal = function () {
         return new VaultModal(window.OshVault).show();
     };
-
-    window.mountLockButton = mountLockButton;
 })();

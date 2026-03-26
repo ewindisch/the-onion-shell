@@ -41,10 +41,9 @@
     </noscript>
     <div id="container">
         <div id="header">
-            <h1>🧅 The Onion Shell</h1>
-            <div id="header-controls">
-                <!-- TorStatusWidget and lang selector mount here -->
-            </div>
+            <!-- Light DOM fallback: visible until Go WASM shadow DOM takes over -->
+            <h1 id="header-title">🧅 The Onion Shell</h1>
+            <div id="header-controls"></div>
         </div>
         <div id="tab-bar">
             <button class="tab active" id="tab-shell">🧅 Shell</button>

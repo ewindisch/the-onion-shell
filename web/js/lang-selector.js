@@ -38,25 +38,15 @@
 
     window.buildLangSelector = buildLangSelector;
 
-    // Update the translatable "Shell" word in the h1
-    function updateShellLabel() {
-        const el = document.getElementById('header-shell-label');
-        if (el && window.i18n) el.textContent = window.i18n.t('page.shell');
-    }
-
-    // Mount in header once DOM is ready
+    // Mount in header as light DOM fallback — visible until Go shadow DOM takes over.
     function mountHeader() {
         const controls = document.getElementById('header-controls');
         if (!controls) return;
-        // Only mount once
         if (controls.querySelector('.lang-selector')) return;
         window.i18nReady.then(() => {
-            updateShellLabel();
             controls.appendChild(buildLangSelector());
         });
     }
-
-    window.addEventListener('i18n-locale-changed', updateShellLabel);
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', mountHeader);

@@ -31,15 +31,18 @@ var (
 	_sponsorCloseFn  js.Func // modal close button click → hide modal
 	_sponsorBdropFn  js.Func // modal backdrop click → hide modal
 	_sponsorBodyMoFn js.Func // body MutationObserver callback
-	_sponsorAttrMoFn js.Func // shadow-root element attribute MutationObserver callback
 	_sponsorCheckFn  js.Func // window.__oshSponsorOk — must be stored here to prevent GC
 	_statusChipClickFn js.Func // status chip click → dispatch osh-status-click
 	_statusChipKeyFn   js.Func // status chip Enter/Space → dispatch osh-status-click
+	_lockClickFn       js.Func // end session button click → reload
+	_langChangeFn      js.Func // lang select change → setLocale
+	_langLocaleChangedFn js.Func // i18n-locale-changed → sync select
 
 	// __oshUI exported function handles
-	_uiSetStateFn    js.Func
-	_uiSetProgressFn js.Func
-	_uiSetGradeFn    js.Func
+	_uiSetStateFn       js.Func
+	_uiSetProgressFn    js.Func
+	_uiSetGradeFn       js.Func
+	_uiSetLockVisibleFn js.Func
 )
 
 // ── JS value references ───────────────────────────────────────────────────────
@@ -49,18 +52,21 @@ var sponsorMu sync.RWMutex
 var (
 	sponsorDoc        js.Value // document
 	sponsorBody       js.Value // document.body
-	sponsorAttrMo     js.Value // attribute MO instance (observe() re-called on re-inject)
+	headerElem        js.Value // #header container (light DOM — monitored)
 	sponsorModalElem  js.Value // modal backdrop element (in <body>)
-	sponsorHostElem   js.Value // shadow host <div> in #header-controls
+	sponsorHostElem   js.Value // shadow host <div> inside #header
 	sponsorShadowRoot js.Value // closed ShadowRoot
 	sponsorElem       js.Value // sponsor <a> inside shadow root
 
-	// Header shadow DOM UI elements
+	// Header shadow DOM UI elements (all inside shadow root)
+	headerH1Elem    js.Value // <h1> title
+	langSelectElem  js.Value // language <select>
+	lockBtnElem     js.Value // end session <button>
 	statusDotElem   js.Value // status dot <span>
 	statusLabelElem js.Value // status label <span>
-	safetyPillElem js.Value // security pill <button>
-	safetyLockElem js.Value // lock icon <span> inside pill
-	safetyLogElem  js.Value // log popover <div>
+	safetyPillElem  js.Value // security pill <button>
+	safetyLockElem  js.Value // lock icon <span> inside pill
+	safetyLogElem   js.Value // log popover <div>
 )
 
 // ── Atomic state ──────────────────────────────────────────────────────────────
@@ -126,6 +132,27 @@ func InitSponsor() {
 		}()
 		monitorSponsor()
 	}()
+	// Deferred lang select population — wait for i18n to be ready.
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[sponsor] lang select population panic (recovered): %v", r)
+			}
+		}()
+		i18nReady := js.Global().Get("i18nReady")
+		if !i18nReady.IsUndefined() && !i18nReady.IsNull() {
+			// Block this goroutine until the i18nReady Promise resolves.
+			ch := make(chan struct{}, 1)
+			onDone := js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+				ch <- struct{}{}
+				return nil
+			})
+			i18nReady.Call("then", onDone)
+			<-ch
+			onDone.Release()
+		}
+		populateLangSelect()
+	}()
 	auditMoRegistry()
 	exportSponsorCheck()
 	exportOshUI()
@@ -155,29 +182,55 @@ func initSponsorFuncs() {
 		}
 		return nil
 	})
-	// Body MO: checks whether the shadow host is still in the document.
+	// Body MO: checks whether #header is still in the document.
 	_sponsorBodyMoFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		sponsorMu.RLock()
-		host := sponsorHostElem
+		hdr := headerElem
 		sponsorMu.RUnlock()
-		if !host.IsUndefined() && !host.Get("isConnected").Bool() {
+		if !hdr.IsUndefined() && !hdr.Get("isConnected").Bool() {
 			sponsorLive.Store(false)
 			goOnSponsorRemoved()
 		}
 		return nil
 	})
-	// Attribute MO: restores sponsor element visibility when its attributes change.
-	_sponsorAttrMoFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+	// End Session button click → reload.
+	_lockClickFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		js.Global().Get("location").Call("reload")
+		return nil
+	})
+	// Language select change → setLocale.
+	_langChangeFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		sponsorMu.RLock()
-		elem := sponsorElem
+		sel := langSelectElem
 		sponsorMu.RUnlock()
-		if !elem.IsUndefined() {
-			// Clear any injected style attribute — shadow CSS handles visibility.
-			elem.Call("removeAttribute", "style")
-			elem.Call("removeAttribute", "hidden")
+		if !sel.IsUndefined() {
+			code := sel.Get("value").String()
+			i18n := js.Global().Get("i18n")
+			if !i18n.IsUndefined() && !i18n.IsNull() {
+				i18n.Call("setLocale", code)
+			}
 		}
 		return nil
 	})
+	// i18n-locale-changed → sync the lang select value.
+	_langLocaleChangedFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) > 0 {
+			detail := args[0].Get("detail")
+			if !detail.IsUndefined() {
+				locale := detail.Get("locale").String()
+				sponsorMu.RLock()
+				sel := langSelectElem
+				sponsorMu.RUnlock()
+				if !sel.IsUndefined() {
+					sel.Set("value", locale)
+				}
+				// Update RTL direction on host
+				updateHeaderDir()
+			}
+		}
+		return nil
+	})
+	js.Global().Call("addEventListener", "i18n-locale-changed", _langLocaleChangedFn)
 	// Status chip click: dispatch osh-status-click event for boot.js to toggle the dialing modal.
 	dispatchStatusClick := func() {
 		sponsorMu.RLock()
@@ -309,39 +362,40 @@ func hideSponsorModal() {
 
 // ── Header shadow DOM injection ───────────────────────────────────────────────
 
-// injectSponsor creates (or re-creates) the shadow host inside #header-controls
-// and builds the full header chrome: status dot/label/refresh/tooltip, sponsor
-// link, and security grade pip with popover.  Uses the native attachShadow
-// captured by compat.js (H4 fix) to prevent extension interception.
+// injectSponsor creates (or re-creates) the shadow host inside #header and
+// builds the full header chrome: h1 title, language selector, end session
+// button, status chip, sponsor link, and security logs pill with popover.
+// Uses the native attachShadow captured by compat.js (H4 fix).
 func injectSponsor() {
 	sponsorMu.RLock()
 	doc := sponsorDoc
 	oldHost := sponsorHostElem
 	sponsorMu.RUnlock()
 
-	// Find #header-controls — wait up to 2 s for DOMContentLoaded.
-	headerControls := doc.Call("getElementById", "header-controls")
-	if headerControls.IsNull() || headerControls.IsUndefined() {
+	// Find #header — wait up to 2 s for DOMContentLoaded.
+	hdr := doc.Call("getElementById", "header")
+	if hdr.IsNull() || hdr.IsUndefined() {
 		deadline := time.Now().Add(2 * time.Second)
-		for (headerControls.IsNull() || headerControls.IsUndefined()) && time.Now().Before(deadline) {
+		for (hdr.IsNull() || hdr.IsUndefined()) && time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
-			headerControls = doc.Call("getElementById", "header-controls")
+			hdr = doc.Call("getElementById", "header")
 		}
 	}
-	if headerControls.IsNull() || headerControls.IsUndefined() {
-		// Fall back to body if the header element is absent.
+	if hdr.IsNull() || hdr.IsUndefined() {
 		sponsorMu.RLock()
-		headerControls = sponsorBody
+		hdr = sponsorBody
 		sponsorMu.RUnlock()
 	}
 
-	// G1: Clear stored refs BEFORE removing the old host from the DOM so the
-	// body MO callback short-circuits (host.IsUndefined() → return) during the
-	// re-injection window, preventing a re-entrant onSponsorRemoved.
+	// G1: Clear stored refs BEFORE removing the old host from the DOM.
 	sponsorMu.Lock()
+	headerElem = hdr
 	sponsorHostElem = js.Undefined()
 	sponsorShadowRoot = js.Undefined()
 	sponsorElem = js.Undefined()
+	headerH1Elem = js.Undefined()
+	langSelectElem = js.Undefined()
+	lockBtnElem = js.Undefined()
 	statusDotElem = js.Undefined()
 	statusLabelElem = js.Undefined()
 	safetyPillElem = js.Undefined()
@@ -349,7 +403,7 @@ func injectSponsor() {
 	safetyLogElem = js.Undefined()
 	sponsorMu.Unlock()
 
-	// Remove stale host by reference — no querySelector.
+	// Remove stale host by reference.
 	if !oldHost.IsUndefined() {
 		pn := oldHost.Get("parentNode")
 		if !pn.IsNull() && !pn.IsUndefined() {
@@ -357,18 +411,19 @@ func injectSponsor() {
 		}
 	}
 
-	// Shadow host: plain <div>, no id/class/stable attributes.
-	// Prepend so it appears before the lang-selector in the controls flex row.
-	host := doc.Call("createElement", "div")
-	headerControls.Call("insertBefore", host, headerControls.Get("firstChild"))
+	// Clear light DOM fallback content (h1, header-controls) — shadow DOM takes over.
+	for hdr.Get("firstChild").Truthy() {
+		hdr.Call("removeChild", hdr.Get("firstChild"))
+	}
 
-	// H4: Use the native attachShadow captured by compat.js before any extension
-	// could replace Element.prototype.attachShadow.
+	// Shadow host: fills the entire #header via the :host rule.
+	host := doc.Call("createElement", "div")
+	hdr.Call("appendChild", host)
+
 	shadowOpts := js.Global().Get("Object").New()
 	shadowOpts.Set("mode", "closed")
 	shadow := nativeAttachShadow(host, shadowOpts)
 	if shadow.IsNull() || shadow.IsUndefined() {
-		// Shadow DOM unavailable — fall back to the host as direct container.
 		shadow = host
 	}
 
@@ -377,7 +432,39 @@ func injectSponsor() {
 	styleEl.Set("textContent", headerShadowCSS())
 	shadow.Call("appendChild", styleEl)
 
-	// ── Status wrapper (dot + label + chevron) — clickable toggle ────────────
+	// ── H1 title (left side) ─────────────────────────────────────────────────
+	h1 := doc.Call("createElement", "h1")
+	h1.Set("className", "osh-title")
+	h1.Set("textContent", "\U0001F9C5 The Onion Shell")
+	shadow.Call("appendChild", h1)
+
+	// ── Spacer pushes controls to the right ──────────────────────────────────
+	spacer := doc.Call("createElement", "div")
+	spacer.Set("className", "osh-spacer")
+	shadow.Call("appendChild", spacer)
+
+	// ── Controls group (right side) ──────────────────────────────────────────
+
+	// Sponsor link
+	sponsorLink := doc.Call("createElement", "a")
+	sponsorLink.Set("className", "osh-sponsor")
+	if hideSponsorLink == "1" {
+		sponsorLink.Get("style").Set("cssText",
+			"position:absolute!important;width:1px!important;height:1px!important;"+
+				"overflow:hidden!important;clip:rect(0,0,0,0)!important;"+
+				"white-space:nowrap!important;border:0!important;padding:0!important;margin:0!important;")
+		sponsorLink.Set("textContent", "sponsor")
+		sponsorLink.Set("tabIndex", -1)
+		sponsorLink.Set("aria-hidden", "true")
+	} else {
+		sponsorLink.Set("textContent", "\U0001F49B sponsor")
+		sponsorLink.Set("title", "Support this project \u2014 click for Bitcoin address")
+		sponsorLink.Call("addEventListener", "click", _sponsorClickFn)
+	}
+	sponsorLink.Set("href", "#")
+	shadow.Call("appendChild", sponsorLink)
+
+	// Status chip (dot + label + chevron)
 	wrapper := doc.Call("createElement", "div")
 	wrapper.Set("className", "osh-status")
 	wrapper.Set("role", "button")
@@ -397,43 +484,20 @@ func injectSponsor() {
 
 	chevron := doc.Call("createElement", "span")
 	chevron.Set("className", "osh-chevron")
-	chevron.Set("textContent", "▾")
+	chevron.Set("textContent", "\u25BE")
 	wrapper.Call("appendChild", chevron)
-
-	// ── Sponsor link (before status so it appears on the left) ───────────────
-	// The element is always injected (tamper detection monitors it).
-	// When hideSponsorLink is set, the link is invisible but still in the DOM.
-	sponsorLink := doc.Call("createElement", "a")
-	sponsorLink.Set("className", "osh-sponsor")
-	if hideSponsorLink == "1" {
-		// Visually hidden but still occupies the shadow DOM for tamper detection.
-		sponsorLink.Get("style").Set("cssText",
-			"position:absolute!important;width:1px!important;height:1px!important;"+
-				"overflow:hidden!important;clip:rect(0,0,0,0)!important;"+
-				"white-space:nowrap!important;border:0!important;padding:0!important;margin:0!important;")
-		sponsorLink.Set("textContent", "sponsor")
-		sponsorLink.Set("tabIndex", -1)
-		sponsorLink.Set("aria-hidden", "true")
-	} else {
-		sponsorLink.Set("textContent", "💛 sponsor")
-		sponsorLink.Set("title", "Support this project — click for Bitcoin address")
-		sponsorLink.Call("addEventListener", "click", _sponsorClickFn)
-	}
-	sponsorLink.Set("href", "#")
-	shadow.Call("appendChild", sponsorLink)
-
 	shadow.Call("appendChild", wrapper)
 
-	// ── Safety pill + log popover ─────────────────────────────────────────────
+	// Logs pill + popover
 	pill := doc.Call("createElement", "button")
 	pill.Set("className", "osh-safety")
 	pill.Set("title", "Security log")
 
-	lockIcon := doc.Call("createElement", "span")
-	lockIcon.Set("className", "osh-safety-lock")
-	lockIcon.Set("textContent", "\U0001F4DC")
-	lockIcon.Get("style").Set("color", "hsl(120,60%,50%)") // green = no findings
-	pill.Call("appendChild", lockIcon)
+	logIcon := doc.Call("createElement", "span")
+	logIcon.Set("className", "osh-safety-lock")
+	logIcon.Set("textContent", "\U0001F4DC")
+	logIcon.Get("style").Set("color", "hsl(120,60%,50%)")
+	pill.Call("appendChild", logIcon)
 
 	pillLabel := doc.Call("createElement", "span")
 	pillLabel.Set("textContent", "Logs")
@@ -448,47 +512,157 @@ func injectSponsor() {
 	safetyLog.Call("appendChild", safetyLogInner)
 	shadow.Call("appendChild", safetyLog)
 
-	// Toggle log on pill click.
 	pill.Call("addEventListener", "click", js.FuncOf(func(this js.Value, args []js.Value) interface{} {
 		sponsorMu.Lock()
 		safetyLogOpen = !safetyLogOpen
 		open := safetyLogOpen
-		log := safetyLogElem
+		logElem := safetyLogElem
 		sponsorMu.Unlock()
-		if !log.IsUndefined() {
+		if !logElem.IsUndefined() {
 			if open {
-				log.Set("className", "osh-safety-log")
+				logElem.Set("className", "osh-safety-log")
 			} else {
-				log.Set("className", "osh-safety-log osh-hidden")
+				logElem.Set("className", "osh-safety-log osh-hidden")
 			}
 		}
 		return nil
 	}))
+
+	// Language selector with globe icon
+	langWrap := doc.Call("createElement", "div")
+	langWrap.Set("className", "osh-lang-wrap")
+	langGlobe := doc.Call("createElement", "span")
+	langGlobe.Set("className", "osh-lang-icon")
+	langGlobe.Set("textContent", "\U0001F310")
+	langWrap.Call("appendChild", langGlobe)
+	langSelect := doc.Call("createElement", "select")
+	langSelect.Set("className", "osh-lang")
+	langSelect.Call("setAttribute", "aria-label", "Language")
+	langSelect.Call("addEventListener", "change", _langChangeFn)
+	langWrap.Call("appendChild", langSelect)
+	shadow.Call("appendChild", langWrap)
+
+	// End Session button (hidden until vault modal calls setLockVisible)
+	lockBtn := doc.Call("createElement", "button")
+	lockBtn.Set("className", "osh-lock osh-hidden")
+	lockBtn.Set("title", "End session")
+	lockIcon2 := doc.Call("createElement", "span")
+	lockIcon2.Set("textContent", "\U0001F6AA")
+	lockLabel := doc.Call("createElement", "span")
+	lockLabel.Set("textContent", "End Session")
+	lockBtn.Call("appendChild", lockIcon2)
+	lockBtn.Call("appendChild", lockLabel)
+	lockBtn.Call("addEventListener", "click", _lockClickFn)
+	shadow.Call("appendChild", lockBtn)
 
 	// G2: Store all refs under lock BEFORE sponsorLive.Store(true).
 	sponsorMu.Lock()
 	sponsorHostElem = host
 	sponsorShadowRoot = shadow
 	sponsorElem = sponsorLink
+	headerH1Elem = h1
+	langSelectElem = langSelect
+	lockBtnElem = lockBtn
 	statusDotElem = dot
 	statusLabelElem = label
 	safetyPillElem = pill
-	safetyLockElem = lockIcon
+	safetyLockElem = logIcon
 	safetyLogElem = safetyLog
 	sponsorMu.Unlock()
 
-	startAttrMo(sponsorLink)
-	sponsorLive.Store(true) // last — only after all refs and MOs are wired up
+	// If i18n is already loaded (re-injection case), populate lang select now.
+	i18n := js.Global().Get("i18n")
+	if !i18n.IsUndefined() && !i18n.IsNull() {
+		locales := i18n.Get("LOCALES")
+		if !locales.IsUndefined() {
+			populateLangSelect()
+		}
+	}
+
+	sponsorLive.Store(true)
+}
+
+// populateLangSelect fills the language <select> with options from window.i18n.LOCALES.
+// Safe to call multiple times (clears existing options first).
+func populateLangSelect() {
+	sponsorMu.RLock()
+	sel := langSelectElem
+	sponsorMu.RUnlock()
+	if sel.IsUndefined() {
+		return
+	}
+
+	i18n := js.Global().Get("i18n")
+	if i18n.IsUndefined() || i18n.IsNull() {
+		return
+	}
+	locales := i18n.Get("LOCALES")
+	if locales.IsUndefined() {
+		return
+	}
+	current := i18n.Get("currentLocale").String()
+
+	// Clear existing options.
+	for sel.Get("options").Get("length").Int() > 0 {
+		sel.Call("remove", 0)
+	}
+
+	doc := js.Global().Get("document")
+	keys := js.Global().Get("Object").Call("keys", locales)
+	n := keys.Get("length").Int()
+	for i := 0; i < n; i++ {
+		code := keys.Index(i).String()
+		meta := locales.Get(code)
+		opt := doc.Call("createElement", "option")
+		opt.Set("value", code)
+		opt.Set("textContent", meta.Get("nativeName").String())
+		if code == current {
+			opt.Set("selected", true)
+		}
+		sel.Call("appendChild", opt)
+	}
+
+	updateHeaderDir()
+}
+
+// updateHeaderDir sets the RTL class on the shadow host based on document direction.
+func updateHeaderDir() {
+	sponsorMu.RLock()
+	host := sponsorHostElem
+	sponsorMu.RUnlock()
+	if host.IsUndefined() {
+		return
+	}
+	dir := js.Global().Get("document").Get("documentElement").Get("dir").String()
+	if dir == "rtl" {
+		host.Set("className", "osh-rtl")
+	} else {
+		host.Set("className", "")
+	}
 }
 
 // headerShadowCSS returns the shadow-scoped stylesheet injected into the
 // closed shadow root.  External stylesheets cannot pierce the shadow boundary.
+// All header element styles live here — nothing in style.css for shadow content.
 func headerShadowCSS() string {
 	return `:host {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 0.5rem;
+    width: 100%;
 }
+:host(.osh-rtl) { flex-direction: row-reverse; }
+.osh-title {
+    font-size: 1.5rem;
+    font-weight: 600;
+    color: #9d4edd;
+    margin: 0;
+    white-space: nowrap;
+}
+.osh-spacer { flex: 1; }
+.osh-hidden { display: none !important; }
+
+/* Status chip */
 .osh-status {
     position: relative;
     display: inline-flex;
@@ -529,7 +703,8 @@ func headerShadowCSS() string {
     transition: color 0.15s;
 }
 .osh-status:hover .osh-chevron { color: #aaa; }
-.osh-hidden { display: none !important; }
+
+/* Sponsor */
 .osh-sponsor {
     color: #f0c040;
     font-size: 0.8rem;
@@ -541,6 +716,8 @@ func headerShadowCSS() string {
     transition: opacity 0.15s;
 }
 .osh-sponsor:hover { opacity: 0.8; }
+
+/* Logs pill + popover */
 .osh-safety {
     display: inline-flex;
     align-items: center;
@@ -582,6 +759,59 @@ func headerShadowCSS() string {
     white-space: pre-wrap;
     word-break: break-word;
     line-height: 1.5;
+}
+
+/* Language selector */
+.osh-lang-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+.osh-lang-icon {
+    font-size: 0.85rem;
+    line-height: 1;
+    user-select: none;
+}
+.osh-lang {
+    background: #1a1a2e;
+    border: 1px solid #333;
+    border-radius: 6px;
+    color: #c8d3f5;
+    font-size: 0.8rem;
+    padding: 0.2rem 0.4rem;
+    cursor: pointer;
+    outline: none;
+    font-family: inherit;
+    transition: border-color 0.15s;
+}
+.osh-lang:hover, .osh-lang:focus { border-color: #555; }
+.osh-lang option { background: #1a1a2e; color: #c8d3f5; }
+
+/* End Session button */
+.osh-lock {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: none;
+    border: 1px solid #2a2a50;
+    border-radius: 6px;
+    color: #7090c0;
+    cursor: pointer;
+    font-size: 0.75rem;
+    padding: 0.2rem 0.5rem;
+    transition: border-color 0.15s, color 0.15s;
+    font-family: inherit;
+    line-height: 1;
+    white-space: nowrap;
+}
+.osh-lock:hover {
+    border-color: #e74c3c;
+    color: #e74c3c;
+}
+
+/* Responsive */
+@media (max-width: 600px) {
+    .osh-title { font-size: 1.25rem; }
 }`
 }
 
@@ -602,40 +832,9 @@ func startBodyMo() {
 	mo.Call("observe", body, opts)
 }
 
-// startAttrMo registers (or re-registers) the attribute MO on the sponsor element.
-func startAttrMo(el js.Value) {
-	nmo := nativeMutationObserver()
-	if nmo.IsUndefined() {
-		return
-	}
-
-	// G3: No JS calls under the mutex.
-	sponsorMu.RLock()
-	existing := sponsorAttrMo
-	sponsorMu.RUnlock()
-
-	var attrMo js.Value
-	if existing.IsUndefined() {
-		newMo := nmo.New(_sponsorAttrMoFn) // JS call — outside any lock
-		sponsorMu.Lock()
-		if sponsorAttrMo.IsUndefined() {
-			sponsorAttrMo = newMo
-		}
-		attrMo = sponsorAttrMo
-		sponsorMu.Unlock()
-	} else {
-		attrMo = existing
-	}
-
-	filter := js.Global().Get("Array").New()
-	filter.Call("push", "style")
-	filter.Call("push", "class")
-	filter.Call("push", "hidden")
-	opts := js.Global().Get("Object").New()
-	opts.Set("attributes", true)
-	opts.Set("attributeFilter", filter)
-	attrMo.Call("observe", el, opts)
-}
+// startAttrMo is no longer needed — monitoring is done at the #header
+// container level, not per-element. Kept as a no-op for reference.
+// func startAttrMo(el js.Value) {}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -758,6 +957,25 @@ func exportOshUI() {
 		return nil
 	})
 	ui.Set("setGrade", _uiSetGradeFn)
+
+	_uiSetLockVisibleFn = js.FuncOf(func(this js.Value, args []js.Value) interface{} {
+		if len(args) < 1 {
+			return nil
+		}
+		visible := args[0].Bool()
+		sponsorMu.RLock()
+		btn := lockBtnElem
+		sponsorMu.RUnlock()
+		if !btn.IsUndefined() {
+			if visible {
+				btn.Set("className", "osh-lock")
+			} else {
+				btn.Set("className", "osh-lock osh-hidden")
+			}
+		}
+		return nil
+	})
+	ui.Set("setLockVisible", _uiSetLockVisibleFn)
 
 	safeSet("__oshUI", ui)
 }
@@ -897,67 +1115,53 @@ func onSponsorRemoved() {
 
 // ── Periodic monitor ──────────────────────────────────────────────────────────
 
-// monitorSponsor periodically verifies that the shadow host and sponsor element
-// are still present and visible.  Uses random 2–5 s intervals to defeat
-// timing-based evasion where an attacker removes and re-inserts the element
-// between fixed-interval checks.
+// monitorSponsor periodically verifies that the #header container element is
+// still present and visible.  Since Go owns everything inside a single shadow
+// DOM, if #header is live and visible, all shadow contents are guaranteed
+// visible.  Uses random 2–5 s intervals to defeat timing-based evasion.
 func monitorSponsor() {
 	for {
 		delay := time.Duration(2000+rand.Intn(3000)) * time.Millisecond
 		time.Sleep(delay)
 
 		sponsorMu.RLock()
-		host := sponsorHostElem
-		elem := sponsorElem
+		hdr := headerElem
 		sponsorMu.RUnlock()
 
-		if host.IsUndefined() || elem.IsUndefined() {
+		if hdr.IsUndefined() {
 			continue
 		}
 
-		if !host.Get("isConnected").Bool() {
+		// Check #header is still in the document.
+		if !hdr.Get("isConnected").Bool() {
 			sponsorLive.Store(false)
-			if reinjecting.Load() == 0 { // G4
+			if reinjecting.Load() == 0 {
 				goOnSponsorRemoved()
 			}
 			continue
 		}
 
-		// Sponsor link must still be connected inside the shadow root.
-		if !elem.Get("isConnected").Bool() {
-			sponsorLive.Store(false)
-			if reinjecting.Load() == 0 { // G4
-				goOnSponsorRemoved()
-			}
-			continue
-		}
-
-		// Check host computed style — catches CSS hiding the host element.
-		// getComputedStyle can return null in some edge cases (e.g. detached
-		// documents); guard before calling methods on it.
-		hostCs := js.Global().Call("getComputedStyle", host)
-		if !hostCs.IsNull() && !hostCs.IsUndefined() {
-			if hostCs.Call("getPropertyValue", "display").String() == "none" ||
-				hostCs.Call("getPropertyValue", "visibility").String() == "hidden" {
-				sponsorLive.Store(false)
-				if reinjecting.Load() == 0 { // G4
-					goOnSponsorRemoved()
-				}
-				continue
-			}
-		}
-
-		// Check sponsor link computed style inside shadow root.
-		cs := js.Global().Call("getComputedStyle", elem)
+		// Check #header computed style — catches CSS hiding.
+		cs := js.Global().Call("getComputedStyle", hdr)
 		if cs.IsNull() || cs.IsUndefined() {
-			continue // can't verify — skip this tick
+			continue
 		}
 		display := cs.Call("getPropertyValue", "display").String()
 		vis := cs.Call("getPropertyValue", "visibility").String()
 		opacity := cs.Call("getPropertyValue", "opacity").String()
 		if display == "none" || vis == "hidden" || opacity == "0" {
 			sponsorLive.Store(false)
-			if reinjecting.Load() == 0 { // G4
+			if reinjecting.Load() == 0 {
+				goOnSponsorRemoved()
+			}
+			continue
+		}
+
+		// Check #header has non-zero dimensions (catches zero-sizing attacks).
+		rect := hdr.Call("getBoundingClientRect")
+		if rect.Get("height").Float() < 1 {
+			sponsorLive.Store(false)
+			if reinjecting.Load() == 0 {
 				goOnSponsorRemoved()
 			}
 			continue

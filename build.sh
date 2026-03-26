@@ -12,7 +12,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WEB_DIR="$SCRIPT_DIR/web"
-TORTERM_DIR="$SCRIPT_DIR/../torterm"
+ARTI_WASM_DIR="$SCRIPT_DIR/../torterm/arti-wasm"
 WANIX_DIR="$SCRIPT_DIR/../wanix"
 
 # ── Parse flags ──────────────────────────────────────────────────────────────
@@ -65,27 +65,28 @@ else
 fi
 echo "    Copied: $WEB_DIR/wasm_exec.js"
 
-# 3. Build + copy Arti WASM package (Rust → WASM via wasm-pack)
+# 3. Build + copy Arti JS WASM package (Rust → WASM via wasm-pack)
 echo ""
-ARTI_BRIDGE_DIR="$TORTERM_DIR/arti-bridge"
-if [ -d "$ARTI_BRIDGE_DIR" ] && command -v wasm-pack >/dev/null 2>&1; then
-    echo ">>> Building Arti Bridge WASM..."
-    (cd "$ARTI_BRIDGE_DIR" && wasm-pack build --target web --out-dir ../web/arti-pkg)
-    echo "    Built: arti_bridge.js, arti_bridge_bg.wasm"
-elif [ -d "$TORTERM_DIR/web/arti-pkg" ]; then
-    echo ">>> Copying pre-built Arti WASM package..."
-    echo "    (wasm-pack not found or arti-bridge dir missing — using cached build)"
+ARTI_JS_DIR="$ARTI_WASM_DIR/arti-js"
+ARTI_PKG_DIR="$ARTI_WASM_DIR/arti-pkg"
+if [ -d "$ARTI_JS_DIR" ] && command -v wasm-pack >/dev/null 2>&1; then
+    echo ">>> Building Arti JS WASM bindings..."
+    (cd "$ARTI_JS_DIR" && wasm-pack build --target web --out-dir "$ARTI_PKG_DIR")
+    echo "    Built: arti_js.js, arti_js_bg.wasm"
+elif [ -d "$ARTI_PKG_DIR" ]; then
+    echo ">>> Using pre-built Arti JS WASM package..."
+    echo "    (wasm-pack not found or arti-js dir missing — using cached build)"
 else
-    echo "    Warning: Arti WASM package not available"
+    echo "    Warning: Arti JS WASM package not available"
     echo "    Install wasm-pack: cargo install wasm-pack"
 fi
 
-echo ">>> Copying Arti WASM package..."
-if [ -d "$TORTERM_DIR/web/arti-pkg" ]; then
-    cp -r "$TORTERM_DIR/web/arti-pkg/"* "$WEB_DIR/arti-pkg/"
-    echo "    Copied: arti_bridge.js, arti_bridge_bg.wasm"
+echo ">>> Copying Arti JS WASM package..."
+if [ -d "$ARTI_PKG_DIR" ]; then
+    cp -r "$ARTI_PKG_DIR/"* "$WEB_DIR/arti-pkg/"
+    echo "    Copied to $WEB_DIR/arti-pkg/"
 else
-    echo "    Warning: Arti WASM package not found at $TORTERM_DIR/web/arti-pkg"
+    echo "    Warning: Arti JS WASM package not found at $ARTI_PKG_DIR"
 fi
 
 # 4. JavaScript bridge files live in web/js/ — no copy needed
